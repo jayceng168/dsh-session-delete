@@ -1,0 +1,33 @@
+{
+  "name": "dsh-session-delete",
+  "version": "0.2.0",
+  "description": "DSH sidebar session deletion & bulk archive, rebuilt for the 0.3.x context-menu service (adds delete-session to session row menus and archive-all/delete-all to workspace row menus)",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "plugin"
+  ],
+  "license": "MIT"
+}
