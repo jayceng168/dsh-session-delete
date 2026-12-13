@@ -23,11 +23,21 @@
     "cordis.patch.yml",
     "README.md"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/jayceng168/dsh-session-delete.git"
+  },
+  "homepage": "https://github.com/jayceng168/dsh-session-delete#readme",
+  "bugs": {
+    "url": "https://github.com/jayceng168/dsh-session-delete/issues"
+  },
   "keywords": [
     "dsh",
     "deepseek-harness",
     "cordis",
-    "plugin"
+    "plugin",
+    "session-delete",
+    "archive"
   ],
   "license": "MIT"
 }

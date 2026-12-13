@@ -1,9 +1,16 @@
 # dsh-session-delete
 
-DSH（DeepSeek Harness）插件：在左侧工作区侧栏的右键菜单里提供
+DSH（DeepSeek Harness）插件：给侧栏会话行、对话区头部和工作区行补上会话删除 / 归档能力。
 
-- **会话行** → 删除会话（永久删除该会话的本地日志目录）
-- **工作区行** → 归档全部会话 / 删除全部会话
+| 右键位置 | 菜单项 |
+| --- | --- |
+| 侧栏**会话行** | 删除会话（永久删除该会话的本地日志目录） |
+| 对话区右上「更多」 | 删除会话（同一个确认框） |
+| 侧栏**工作区行** | 归档全部会话 / 删除全部会话 |
+
+> 本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
+
+仓库地址：<https://github.com/jayceng168/dsh-session-delete>
 
 ## 0.2.0 重写说明（适配 DSH 0.3.x）
 
@@ -17,11 +24,18 @@ DSH（DeepSeek Harness）插件：在左侧工作区侧栏的右键菜单里提�
 
 本版改为：
 
-- **Client 半**用官方菜单服务 `ctx.contextMenus.register({ id, target, order, resolve })`，
-  `target` 取 `'sessionHeader'`（会话行）/ `'workspace'`（工作区行）——
-  这是 `dsh-client-ui-workspace` 实际注册的目标族名，`'session'` 不存在，
-  写错会导致菜单项永不出现；`resolve(value)` 返回动作数组
-  （`{ id, label, danger, separatorBefore, icon, run }`），随插件卸载自动撤销。
+- **Client 半**用官方菜单服务 `ctx.contextMenus.register({ id, target, order, resolve })`。
+  `target` 是**目标族名**，`MenuRegistry.resolve()` 按 `p.kind === target.kind` 精确过滤，
+  族名写错不会报错，只是菜单项永远不出现。三个族名的真实来源：
+
+  | target | 位置 | `resolve` 收到的 `value` |
+  | --- | --- | --- |
+  | `'session'` | 侧栏会话行（`dsh-client-ui-workspace`） | `{ sessionId, displayTitle }` |
+  | `'sessionHeader'` | 对话区右上「更多」（`dsh-client-ui-conversation`） | `{ sessionId }`（无标题） |
+  | `'workspace'` | 侧栏工作区行 | `{ workspaceId, path, displayTitle }` |
+
+  `resolve(value)` 返回动作数组（`{ id, label, danger, separatorBefore, icon, run }`），
+  随插件卸载自动撤销。
 - **Host 半**用 `sessionPersistence.list()` 的 `location.path` 定位会话目录，
   校验通过后 `rm` 整目录，再做 `archiveSession` + `detachSession` 簿记。
 
