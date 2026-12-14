@@ -412,16 +412,42 @@ host('拒绝相对路径、错误目录、错误头、错误日志名、缺失�
   assert.deepEqual(f.opened, []);
 });
 
-host('独占 writer 冲突返回 409，不清理会话，释放后可重试', async f => {
+host('独占写锁冲突时保留待办，允许手动重试', async f => {
   await f.seed('one');
   f.hooks.open = () => { throw namedError('SessionAlreadyOwnedError'); };
-  refused(await f.single('one'), 409, 'busy', { archived: true });
+  report(await f.single('one'), { pending: 1, pendingIds: ['one'] }, 202);
   await f.kept('one');
   assert.deepEqual(f.registry.get('a').sessionIds, ['one']);
   assert.deepEqual(f.closed, []);
   f.hooks.open = undefined;
   report(await f.single('one'), { deleted: 1 });
   await f.deleted('one');
+});
+
+test('后台重试遵守撤销和版本变化，写锁释放后不重启即可删除', { timeout: 6000 }, async t => {
+  const f = await fixture(t);
+  const ids = ['edited', 'cancelled', 'retry'];
+  const edited = await f.seed('edited');
+  await f.seed('cancelled');
+  await f.seed('retry');
+  f.hooks.open = () => { throw namedError('SessionAlreadyOwnedError'); };
+  report(await f.request('delete-all', project(...ids)), {pending: 3, pendingIds: ids});
+  edited.revision = 'v2';
+  await f.registry.unarchiveSession('cancelled');
+  await f.registry.archiveSession('cancelled');
+  const done = Promise.withResolvers();
+  const unarchive = f.registry.unarchiveSession;
+  f.registry.unarchiveSession = async id => {
+    await unarchive(id);
+    if (id === 'retry') done.resolve();
+  };
+  f.hooks.open = undefined;
+  const timeout = setTimeout(() => done.reject(new Error('retry timed out')), 5000);
+  try { await done.promise; } finally { clearTimeout(timeout); }
+  await f.deleted('retry');
+  await f.kept('edited', 'cancelled');
+  assert.deepEqual(f.opened, ['retry']);
+  assert.equal(f.pending.has('cancelled'), false);
 });
 
 host('已排队会话遇到 writer 冲突仍保留待办，可取消或重启重试', async f => {
@@ -464,7 +490,7 @@ host('批量删除时写锁冲突的会话仍在归档中，其他会话正常�
   await f.seed('free');
   f.hooks.open = id => { if (id === 'locked') throw namedError('SessionAlreadyOwnedError'); };
   report(await f.request('delete-all', project('locked', 'free')), {
-    deleted: 1, failed: [{ id: 'locked', code: 'busy', archived: true }],
+    deleted: 1, pending: 1, pendingIds: ['locked'],
   });
   assert.ok(f.archived.has('locked'));
   await f.kept('locked');
@@ -570,7 +596,7 @@ for (const [lang, deleted, pending, undo] of [
       if (action !== 'delete') assert.ok(queued.includes(`${deleted} 1`));
       assert.ok(queued.includes(undo));
       assert.ok(queued.includes('queued-id'));
-      assert.doesNotMatch(queued, /占用|still in use/i);
+      assert.doesNotMatch(queued, /占用|still in use|下次启动|next start/i);
     }
   });
 }
@@ -607,7 +633,7 @@ test('客户端注册三个菜单族、确认层和图标，按归属提供中�
   };
   const disposers = [];
   client.apply({ get: name => services[name], effect: setup => disposers.push(setup()) });
-  assert.equal(slots.get('dsh-session-delete.confirm.v0.3.1'), 'shell.overlay');
+  assert.equal(slots.get('dsh-session-delete.confirm.v0.3.2'), 'shell.overlay');
   assert.deepEqual(new Set(menus.keys()), new Set(['workspace', 'session', 'sessionHeader']));
   assert.equal(new Set([...menus.values()].map(spec => spec.id)).size, 3);
   for (const { resolve, order } of menus.values()) {

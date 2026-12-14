@@ -1,6 +1,6 @@
 {
   "name": "dsh-session-delete",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "Delete individual sessions, archive idle sessions, or delete archived or all sessions in a DSH project. Active work is skipped.",
   "type": "module",
   "main": "index.js",

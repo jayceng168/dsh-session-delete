@@ -39,6 +39,24 @@ async function locate(persistence, id) {
   return { dir, revision: snap.revision };
 }
 
+// DSH 0.3.0-rc.2 registers one lifecycle effect per Web agent on the
+// controller. If this internal layout changes, leave ownership with DSH.
+function webLifecycle(ctx, agent) {
+  const controller = ctx.get?.('sessionController')?.[Symbol.for('cordis.original')];
+  const fiber = controller?.ctx?.fiber;
+  if (controller?.name !== 'sessionController' || fiber?.state !== 2 ||
+      !fiber._disposables?.[Symbol.iterator] || agent.session.header?.origin === 'subagent' ||
+      controller.ctx.agents?.get(agent.id) !== agent) return;
+  const label = `agentLoop.lifecycle(${agent.id})`;
+  const matches = [...fiber._disposables].filter(fn => typeof fn === 'function' &&
+    fn[Symbol.for('cordis.effect')]?.label === label);
+  if (matches.length === 1) return matches[0];
+}
+
+function hasInput(agent) {
+  return agent?.inbox?.nextTurn?.length > 0 || agent?.inbox?.nextStep?.length > 0;
+}
+
 function operations(ctx, pending) {
   const { workspaceRegistry: registry, sessionPersistence: persistence, sessions, agents } = ctx;
   const archived = id => registry.archivedSessionIds.includes(id);
@@ -48,20 +66,49 @@ function operations(ctx, pending) {
   const held = id => sessions.get(id) != null || agents.get(id) != null;
   const processing = new Map();
   const unarchiving = new Set();
+  const retries = new Map();
   let stopped = false;
+
+  function cancelRetry(id) {
+    clearTimeout(retries.get(id));
+    retries.delete(id);
+  }
+
+  // Retry only the same durable request. Live agents are never closed by a timer.
+  function retryWriter(id, attempt) {
+    if (stopped || retries.has(id)) return;
+    const ticket = pending.get(id);
+    if (!ticket) return;
+    const delay = Math.min(1000 * 2 ** Math.min(attempt, 6), 60000);
+    const timer = setTimeout(async () => {
+      if (stopped || retries.get(id) !== timer) return;
+      retries.delete(id);
+      try {
+        if (pending.get(id) === ticket) await resume(id, attempt + 1);
+      } catch (error) { console.error('[dsh-session-delete] retry', id, error); }
+    }, delay);
+    timer.unref?.();
+    retries.set(id, timer);
+  }
 
   async function activity(id) {
     const items = await ctx.waterfall('workspace/session-activity', { sessionId: id }, async () => []);
     if (!Array.isArray(items)) throw new Error('Invalid activity result');
     const kinds = new Set(items.map(item => item.kind));
     if (running(id)) kinds.add('turn');
+    if (hasInput(agents.get(id))) kinds.add('inbox');
     if (kinds.size) return { code: 'active', activity: [...kinds] };
   }
 
   async function processOne(id, action, ws, token, ticket) {
     const deleting = action !== 'archive-all';
+    const original = sessions.get(id);
+    const agent = agents.get(id);
+    const seq = original?.seq;
     const wasArchived = archived(id);
-    const changed = () => stopped || token.cancelled || !inScope(id, ws);
+    const changed = () => stopped || token.cancelled || !inScope(id, ws) ||
+      (sessions.get(id) != null && sessions.get(id) !== original) ||
+      (agents.get(id) != null && agents.get(id) !== agent);
     if (changed() || (wasArchived && unarchiving.has(id)) ||
         (action === 'delete-archived' && !wasArchived) || (!deleting && wasArchived)) {
       return { code: 'changed' };
@@ -73,6 +120,11 @@ function operations(ctx, pending) {
     try {
       const busy = await activity(id);
       if (busy) return busy;
+      if (agent?.runMaintenance && agent.status === 'idle') {
+        // DSH also reports idle during maintenance. A second claim is refused.
+        try { await agent.runMaintenance(async () => {}); }
+        catch { return { code: 'active', activity: ['maintenance'] }; }
+      }
       let initial;
       if (deleting) {
         stage = 'list-failed';
@@ -82,7 +134,8 @@ function operations(ctx, pending) {
         if (initial.code) return initial;
         if (ticket && ticket.revision !== initial.revision) return { code: 'changed' };
       }
-      if (changed() || archived(id) !== wasArchived) return { code: 'changed' };
+      if (changed() || archived(id) !== wasArchived || original?.seq !== seq) return { code: 'changed' };
+      if (hasInput(agents.get(id))) return { code: 'active', activity: ['inbox'] };
       if (!wasArchived) {
         stage = 'archive-failed';
         await registry.archiveSession(id);
@@ -92,26 +145,53 @@ function operations(ctx, pending) {
       stage = 'activity-failed';
       const afterArchive = await activity(id);
       if (afterArchive) return afterArchive;
-      if (changed() || !archived(id)) return { code: 'changed' };
-      if (held(id)) {
-        // Only the owner may release a loaded session's writer. Never cancel a turn.
+      if (changed() || !archived(id) || original?.seq !== seq) return { code: 'changed' };
+      if (held(id) && !ticket && agent?.id === id && original?.id === id && agent.session === original &&
+          agent.status === 'idle' && typeof agent.runMaintenance === 'function' &&
+          Array.isArray(agent.inbox?.nextTurn) && Array.isArray(agent.inbox?.nextStep)) {
+        if (agents.get(id) !== agent || sessions.get(id) !== original) return { code: 'changed' };
+        const release = webLifecycle(ctx, agent);
+        if (release) {
+          stage = 'release-failed';
+          let closing;
+          // Begin teardown synchronously while idle. Await outside maintenance
+          // because the controller's teardown waits for whenIdle() itself.
+          await agent.runMaintenance(async signal => {
+            if (!signal.aborted && !changed() && archived(id) && !hasInput(agent) &&
+                original.seq === seq && agents.get(id) === agent && sessions.get(id) === original &&
+                webLifecycle(ctx, agent) === release) closing = release();
+          });
+          if (!closing) return { code: 'changed' };
+          await closing;
+          if (changed() || !archived(id) || held(id) || original.seq !== seq) return { code: 'changed' };
+        }
+      }
+      async function defer() {
         if (!ticket) {
           stage = 'queue-failed';
+          cancelRetry(id);
           await pending.put(id, { revision: initial.revision, workspaceId: ws });
-          if (changed() || !archived(id) || running(id)) {
-            await pending.delete(id);
-            return { code: 'changed' };
-          }
+        }
+        if (changed() || !archived(id) || running(id) || hasInput(agents.get(id)) || original?.seq !== seq) {
+          await pending.delete(id);
+          return { code: 'changed' };
         }
         return { code: 'pending', archived: true };
       }
+      if (held(id)) return await defer();
       stage = 'open-failed';
       if (ticket || token.released) {
         // A read open joins the persistence backend's asynchronous writer close.
         const reader = await persistence.open(id, 'read');
         await reader.close();
       }
-      handle = await persistence.open(id, 'write');
+      if (changed() || !archived(id) || held(id)) return { code: 'changed' };
+      try { handle = await persistence.open(id, 'write'); }
+      catch (error) {
+        if (error?.name !== 'SessionAlreadyOwnedError') throw error;
+        if (changed() || !archived(id) || held(id)) return { code: 'changed' };
+        return await defer();
+      }
       stage = 'list-failed';
       const current = await locate(persistence, id);
       if (current.code) return current;
@@ -151,7 +231,7 @@ function operations(ctx, pending) {
     return result;
   }
 
-  async function run(id, action, ws, ticket) {
+  async function run(id, action, ws, ticket, attempt = 0) {
     if (processing.has(id) || stopped) return { code: 'busy' };
     const token = { cancelled: false, done: Promise.withResolvers() };
     processing.set(id, token);
@@ -162,8 +242,10 @@ function operations(ctx, pending) {
         ticket = pending.get(id);
         result = ticket ? await processOne(id, 'delete-archived', ws, token, ticket) : { code: 'changed' };
       }
-      if (ticket && result.code === 'busy' && pending.get(id)) return { code: 'pending' };
-      if ((ticket || result.code === 'deleted') && result.code !== 'pending' && pending.get(id)) {
+      if (ticket && result.code === 'busy' && pending.get(id)) result = { code: 'pending' };
+      if (result.code === 'pending' && !held(id) && !token.cancelled) retryWriter(id, attempt);
+      if (!stopped && (ticket || result.code === 'deleted') && result.code !== 'pending' && pending.get(id)) {
+        cancelRetry(id);
         await pending.delete(id);
       }
       return result;
@@ -173,16 +255,19 @@ function operations(ctx, pending) {
     }
   }
 
-  async function resume(id) {
+  async function resume(id, attempt = 0) {
+    if (stopped) return;
     const ticket = pending.get(id);
-    if (!ticket || stopped) return;
-    const result = await run(id, 'delete-archived', ticket.workspaceId, ticket);
+    if (!ticket) return;
+    if (processing.has(id)) return retryWriter(id, attempt);
+    const result = await run(id, 'delete-archived', ticket.workspaceId, ticket, attempt);
     if (!['pending', 'deleted'].includes(result.code)) console.warn('[dsh-session-delete] retained', id, result.code);
   }
 
   // Unarchive admission runs inside the registry mutation queue. Never await a
   // deletion there: it can itself be waiting for a registry operation.
   ctx.on('workspace/session-unarchiving', async ({ sessionId }) => {
+    cancelRetry(sessionId);
     unarchiving.add(sessionId);
     const token = processing.get(sessionId);
     if (token) token.cancelled = true;
@@ -198,6 +283,7 @@ function operations(ctx, pending) {
     owner, run, resume, archived,
     async stop() {
       stopped = true;
+      for (const id of retries.keys()) cancelRetry(id);
       await Promise.all([...processing.values()].map(token => token.done.promise));
     },
   };

@@ -20,13 +20,14 @@ window.__ModuleLoader__.load({
 				},
 				keep: "跳过有活动的会话。状态或归属发生变化的会话将保留。",
 				warning: "删除完成后，本地会话记录和日志将无法恢复。",
-				pendingHelp: "以下会话已归档，尚未删除。DSH 释放会话或下次启动时会重试。删除前可在归档列表中选择“取消归档”来撤销。",
+				pendingHelp: "以下会话已归档，尚未删除。插件会在写锁冲突时自动重试，或在会话关闭后重试。删除前可在归档列表中选择“取消归档”来撤销。",
 				empty: "本项目没有符合条件的会话。",
 				archivedButNotDeleted: "会话仍在归档列表中。",
 				cancel: "取消", close: "关闭", busy: "处理中…",
 				counts: { archived: "已归档", deleted: "已删除", pending: "待删除", active: "有活动，已跳过", changed: "已更改，已保留", missing: "未找到", failed: "失败", warnings: "警告" },
-				activity: { job: "后台任务", turn: "对话轮次", subagent: "子代理", schedule: "定时任务" },
+				activity: { job: "后台任务", turn: "对话轮次", subagent: "子代理", schedule: "定时任务", inbox: "有待处理消息", maintenance: "会话维护中" },
 				errors: {
+					"release-failed": "未能安全关闭会话，已保留日志。请稍后重试。",
 					forbidden: "仅 DSH 所有者可执行此操作。",
 					"list-failed": "无法保存或读取会话日志，请检查存储后再试。",
 					"open-failed": "无法打开会话日志。请在归档列表核对后重试。",
@@ -62,13 +63,14 @@ window.__ModuleLoader__.load({
 				},
 				keep: "Sessions with activity or changes to their status or project will be skipped.",
 				warning: "Once deleted, local session records and logs cannot be recovered.",
-				pendingHelp: "These sessions are archived and awaiting deletion. DSH will retry when it releases them or next starts. Unarchive a session before deletion to cancel.",
+				pendingHelp: "These sessions are archived and awaiting deletion. The plugin retries write conflicts automatically and retries when a session closes. Unarchive a session to cancel before deletion.",
 				empty: "No sessions in this project match the selected scope.",
 				archivedButNotDeleted: " The session remains archived.",
 				cancel: "Cancel", close: "Close", busy: "Working…",
 				counts: { archived: "Archived", deleted: "Deleted", pending: "Pending deletion", active: "Skipped (active)", changed: "Kept (changed)", missing: "Missing", failed: "Failed", warnings: "Warnings" },
-				activity: { job: "background job", turn: "turn", subagent: "subagent", schedule: "scheduled task" },
+				activity: { job: "background job", turn: "turn", subagent: "subagent", schedule: "scheduled task", inbox: "queued messages", maintenance: "session maintenance" },
 				errors: {
+					"release-failed": "Could not close this session safely. The log was kept. Please try again later.",
 					forbidden: "Only the DSH owner can perform this action.",
 					"list-failed": "Could not save or read the session log. Check storage and retry.",
 					"open-failed": "Could not open the log. Check the archive before retrying.",
@@ -245,7 +247,7 @@ window.__ModuleLoader__.load({
 				return current && h(Confirm, { state: current, close, confirm });
 			}
 			ctx.effect(() => slots.inject("shell.overlay", () =>
-				slots.register({ name: "shell.overlay", id: "dsh-session-delete.confirm.v0.3.1" }, Overlay)));
+				slots.register({ name: "shell.overlay", id: "dsh-session-delete.confirm.v0.3.2" }, Overlay)));
 
 			function icon(name, path) {
 				const key = `dsh-session-delete.${name}`;
