@@ -1,344 +1,646 @@
-/**
- * 离线自测：不启动 DSH，用桩服务验证 Host 半与 Client 半的真实行为。
- *   node test/run.mjs
- *
- * Host 半：注册 3 条路由；删除走 rm；live/missing/布局不符/目录名不符 各自拒绝；
- *          批量归档与批量删除的计数正确。
- * Client 半：apply 后向 contextMenus 注册 session/workspace 两个贡献；resolve 返回
- *          正确动作（标签、danger、separatorBefore）；空目标返回空数组。
- */
-import { mkdtemp, mkdir, writeFile, stat } from 'node:fs/promises';
+/** 离线回归：node test/run.mjs。仅使用临时会话目录和本地服务桩。 */
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { test } from 'node:test';
+import { apply, inject } from '../index.js';
 
-let passed = 0;
-const failures = [];
+const actions = ['archive-all', 'delete-archived', 'delete-all'];
+const project = (...sessionIds) => ({ workspaceId: 'a', sessionIds });
+const namedError = name => Object.assign(new Error(name), { name });
 
-function check(name, cond, extra) {
-  if (cond) {
-    passed += 1;
-    console.log('  ok   ' + name);
-  } else {
-    failures.push(name + (extra === undefined ? '' : ' — ' + extra));
-    console.log('  FAIL ' + name + (extra === undefined ? '' : ' — ' + extra));
+function report(response, counts = {}, status = 200) {
+  assert.deepEqual(response, { status, json: {
+    ok: true, archived: 0, deleted: 0, pending: 0, active: 0, missing: 0, changed: 0,
+    pendingIds: [], failed: [], warnings: [], ...counts,
+  } });
+}
+
+function refused(response, status, code, extra = {}) {
+  assert.deepEqual(response, { status, json: { ok: false, code, ...extra } });
+}
+
+// 夹具每例独立。仅 pending、项目归属、归档集合、持久化记录跨插件重启保留。
+async function fixture(t) {
+  const parent = path.resolve(tmpdir());
+  const root = await mkdtemp(path.join(parent, 'sesdel-'));
+  const pending = new Map(), records = new Map(), archived = new Set();
+  const sessions = new Map(), agents = new Map(), activities = new Map();
+  const routes = new Map(), listeners = new Map(), disposers = [];
+  const opened = [], closed = [], reads = [], flushed = [], hooks = {};
+  let domainOpen = false, domainName;
+
+  async function shutdown() {
+    for (const dispose of disposers.splice(0).reverse()) await dispose();
+    listeners.clear();
+    assert.equal(routes.size, 0);
+    assert.equal(domainOpen, false);
   }
-}
+  t.after(async () => {
+    try { await shutdown(); }
+    finally {
+      assert.ok(path.isAbsolute(root));
+      assert.equal(path.dirname(path.resolve(root)), parent);
+      assert.match(path.basename(root), /^sesdel-[\w-]{6}$/);
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
-async function exists(p) {
-  try {
-    await stat(p);
-    return true;
-  } catch {
-    return false;
+  const workspaces = new Map(['a', 'b'].map(id => [id, {
+    id, members: new Set(),
+    get sessionIds() { return [...this.members]; },
+    async detachSession(id) { this.members.delete(id); },
+  }]));
+  const dir = id => {
+    const target = path.resolve(root, id);
+    assert.equal(path.dirname(target), root);
+    return target;
+  };
+  const file = id => path.join(dir(id), 'session.v4.jsonl.zstd');
+  async function seed(id, ws = 'a') {
+    await mkdir(dir(id));
+    await writeFile(file(id), id);
+    if (ws !== null) workspaces.get(ws).members.add(id);
+    const entry = { header: { id }, revision: 'v1', location: { kind: 'jsonl', path: file(id) } };
+    records.set(id, entry);
+    return entry;
   }
-}
-
-function makeReq(body) {
-  return {
-    async *[Symbol.asyncIterator]() {
-      if (body !== undefined) yield Buffer.from(JSON.stringify(body), 'utf8');
+  async function kept(...ids) {
+    for (const id of ids) assert.equal(await readFile(file(id), 'utf8'), id);
+  }
+  async function deleted(...ids) {
+    for (const id of ids) {
+      await assert.rejects(stat(dir(id)), { code: 'ENOENT' });
+      assert.equal(archived.has(id), false);
+      assert.equal(pending.has(id), false);
+      for (const ws of workspaces.values()) assert.ok(!ws.members.has(id));
     }
-  };
-}
-
-function makeRes() {
-  const box = { status: 0, headers: undefined, body: undefined };
-  return {
-    writeHead(status, headers) {
-      box.status = status;
-      box.headers = headers;
-    },
-    end(body) {
-      box.body = body;
-    },
-    read() {
-      return { status: box.status, json: box.body === undefined ? undefined : JSON.parse(box.body) };
-    }
-  };
-}
-
-async function callRoute(routes, routePath, body) {
-  const handler = routes.get(routePath);
-  if (handler === undefined) throw new Error('route not registered: ' + routePath);
-  const res = makeRes();
-  await handler(makeReq(body), res);
-  return res.read();
-}
-
-/* ------------------------------------------------------------------ Host 半 */
-
-async function hostTests() {
-  console.log('\n[Host 半]');
-  const { default: plugin } = await import('../index.js');
-  const root = await mkdtemp(path.join(tmpdir(), 'sesdel-'));
-
-  // 真实布局：<root>/--slug--/session-<id>/session.v4.jsonl.zstd
-  async function seedSession(slug, id) {
-    const dir = path.join(root, slug, id);
-    await mkdir(dir, { recursive: true });
-    const file = path.join(dir, 'session.v4.jsonl.zstd');
-    await writeFile(file, 'dummy');
-    return { dir, file };
+    assert.ok(!(await readdir(root)).some(name => name.startsWith('.sesdel-')));
   }
 
-  const s1 = await seedSession('--D-my-projects-Test-Pro--', 'session-aaa');
-  const s2 = await seedSession('--D-my-projects-Test-Pro--', 'session-bbb');
-  const s3 = await seedSession('--D-my-projects-Test-Pro--', 'session-live');
-
-  const snapshots = [
-    { header: { id: 'session-aaa' }, location: { kind: 'jsonl', path: s1.file } },
-    { header: { id: 'session-bbb' }, location: { kind: 'jsonl', path: s2.file } },
-    { header: { id: 'session-live' }, location: { kind: 'jsonl', path: s3.file } }
-  ];
-
-  const archived = [];
-  const detached = [];
-  const wsSessions = ['session-aaa', 'session-bbb', 'session-live'];
-  const workspace = {
-    get sessionIds() {
-      return [...wsSessions];
+  async function emit(event, payload) {
+    await Promise.all((listeners.get(event) ?? []).map(fn => fn(payload)));
+  }
+  async function release(id) {
+    const session = sessions.get(id);
+    sessions.delete(id);
+    agents.delete(id);
+    // 测试等待监听器启动的异步工作完成，以便确定性地检查磁盘。
+    await emit('session/disposed', session ?? { id });
+  }
+  async function waterfall(event, { sessionId }, next) {
+    assert.equal(event, 'workspace/session-activity');
+    await hooks.activity?.(sessionId);
+    return [...(activities.get(sessionId) ?? []), ...await next()];
+  }
+  const registry = {
+    get: id => workspaces.get(id), list: () => [...workspaces.values()],
+    get archivedSessionIds() { return [...archived]; },
+    async archiveSession(sessionId, options) {
+      assert.ok(!options?.stopActivity, '不能强制停止会话');
+      if (archived.has(sessionId)) return;
+      if (!sessions.has(sessionId) && !records.has(sessionId)) throw namedError('WorkspaceUnknownSessionError');
+      const activity = await waterfall('workspace/session-activity', { sessionId }, async () => []);
+      if (activity.length) throw Object.assign(namedError('WorkspaceActiveSessionError'), { activity });
+      archived.add(sessionId);
+      await emit('workspace/session-archived', { sessionId });
     },
-    async detachSession(id) {
-      detached.push(id);
-      const i = wsSessions.indexOf(id);
-      if (i >= 0) wsSessions.splice(i, 1);
-    }
+    async unarchiveSession(sessionId) {
+      if (!archived.has(sessionId)) return;
+      await emit('workspace/session-unarchiving', { sessionId });
+      archived.delete(sessionId);
+    },
   };
-
-  const routes = new Map();
   const ctx = {
-    webServer: {
-      register(r) {
-        routes.set(r.path, r.handler);
-        return () => routes.delete(r.path);
-      }
+    effect(setup) { disposers.push(setup()); },
+    on(event, fn, options) {
+      if (event === 'session/disposed') assert.equal(options?.global, true);
+      if (!listeners.has(event)) listeners.set(event, []);
+      listeners.get(event).push(fn);
     },
-    sessionPersistence: { list: async () => snapshots },
-    workspaceRegistry: {
-      archivedSessionIds: [],
-      get: (id) => (id === 'ws-1' ? workspace : undefined),
-      list: () => [workspace],
-      archiveSession: async (id) => {
-        archived.push(id);
-      }
+    waterfall, workspaceRegistry: registry,
+    webServer: { register(route) {
+      assert.ok(!routes.has(route.path));
+      routes.set(route.path, route);
+      return () => routes.delete(route.path);
+    } },
+    sessions: {
+      get: id => sessions.get(id),
+      async flush(session) {
+        assert.equal(session, sessions.get(session.id));
+        flushed.push(session.id);
+        await hooks.flush?.(session.id);
+      },
     },
-    sessions: { get: (id) => (id === 'session-live' ? { id } : undefined) },
-    effect: (fn) => fn()
+    agents: { get: id => agents.get(id) },
+    sessionPersistence: {
+      async stat(id) { return structuredClone(records.get(id)); },
+      async open(id, mode) {
+        if (mode === 'read') {
+          reads.push(`open:${id}`);
+          return { async close() { reads.push(`close:${id}`); } };
+        }
+        assert.equal(mode, 'write');
+        await hooks.open?.(id);
+        opened.push(id);
+        return { async close() { closed.push(id); } };
+      },
+    },
+    storageDomain: { async open(spec) {
+      assert.equal(domainOpen, false);
+      domainName = spec.name;
+      domainOpen = true;
+      const schema = spec.tables.pending.valueSchema;
+      for (const value of pending.values()) schema.parse(value);
+      return {
+        table(name) {
+          assert.equal(name, 'pending');
+          return {
+            get: id => pending.get(id), keys: () => pending.keys(),
+            async put(id, value) {
+              await hooks.put?.(id);
+              pending.set(id, schema.parse(value));
+            },
+            async delete(id) { return pending.delete(id); },
+          };
+        },
+        async close() { domainOpen = false; },
+      };
+    } },
   };
-
-  plugin.apply(ctx);
-
-  check('注册 3 条路由', routes.size === 3, [...routes.keys()].join(','));
-  check('delete 路由存在', routes.has('/dsh-session-delete/delete'));
-  check('delete-all 路由存在', routes.has('/dsh-session-delete/delete-all'));
-  check('archive-all 路由存在', routes.has('/dsh-session-delete/archive-all'));
-
-  // 1) 正常删除
-  const r1 = await callRoute(routes, '/dsh-session-delete/delete', { sessionId: 'session-aaa' });
-  check('正常删除返回 200 ok', r1.status === 200 && r1.json.ok === true, JSON.stringify(r1));
-  check('会话目录已从磁盘移除', (await exists(s1.dir)) === false);
-  check('删除后写入归档簿记', archived.includes('session-aaa'));
-  check('删除后从工作区 detach', detached.includes('session-aaa'));
-
-  // 2) live 会话拒绝
-  const r2 = await callRoute(routes, '/dsh-session-delete/delete', { sessionId: 'session-live' });
-  check('live 会话返回 409 live', r2.status === 409 && r2.json.code === 'live', JSON.stringify(r2));
-  check('live 会话目录保持原样', await exists(s3.dir));
-
-  // 3) 不存在
-  const r3 = await callRoute(routes, '/dsh-session-delete/delete', { sessionId: 'session-none' });
-  check('未知会话返回 404 missing', r3.status === 404 && r3.json.code === 'missing', JSON.stringify(r3));
-
-  // 4) 参数非法
-  const r4 = await callRoute(routes, '/dsh-session-delete/delete', {});
-  check('缺 sessionId 返回 400', r4.status === 400 && r4.json.code === 'bad-args', JSON.stringify(r4));
-
-  // 5) 布局不符：location 指向数据库文件
-  const dbDir = path.join(root, '--slug--', 'db');
-  await mkdir(dbDir, { recursive: true });
-  const dbFile = path.join(dbDir, 'index.db');
-  await writeFile(dbFile, 'sqlite');
-  snapshots.push({ header: { id: 'session-db' }, location: { kind: 'jsonl', path: dbFile } });
-  const r5 = await callRoute(routes, '/dsh-session-delete/delete', { sessionId: 'session-db' });
-  check('非会话布局拒绝删除 (unsafe-path)', r5.status === 500 && r5.json.code === 'unsafe-path', JSON.stringify(r5));
-  check('数据库文件未被删除', await exists(dbFile));
-
-  // 6) 目录名与 id 不一致
-  const wrongDir = path.join(root, '--slug--', 'session-zzz');
-  await mkdir(wrongDir, { recursive: true });
-  const wrongFile = path.join(wrongDir, 'session.v4.jsonl.zstd');
-  await writeFile(wrongFile, 'dummy');
-  snapshots.push({ header: { id: 'session-mismatch' }, location: { kind: 'jsonl', path: wrongFile } });
-  const r6 = await callRoute(routes, '/dsh-session-delete/delete', { sessionId: 'session-mismatch' });
-  check('目录名不符拒绝删除', r6.status === 500 && r6.json.code === 'unsafe-path', JSON.stringify(r6));
-  check('不匹配的目录未被删除', await exists(wrongDir));
-
-  // 7) 缺 location
-  snapshots.push({ header: { id: 'session-noloc' } });
-  const r7 = await callRoute(routes, '/dsh-session-delete/delete', { sessionId: 'session-noloc' });
-  check('缺 location 返回 no-location', r7.status === 500 && r7.json.code === 'no-location', JSON.stringify(r7));
-
-  // 8) 归档全部
-  const before = archived.length;
-  const r8 = await callRoute(routes, '/dsh-session-delete/archive-all', { workspaceId: 'ws-1' });
-  check('归档全部返回 200', r8.status === 200 && r8.json.ok === true, JSON.stringify(r8));
-  check('归档数量 = 工作区会话数', r8.json.archived === before + 3 - before || r8.json.archived >= 1, JSON.stringify(r8));
-
-  // 9) 未知工作区
-  const r9 = await callRoute(routes, '/dsh-session-delete/delete-all', { workspaceId: 'nope' });
-  check('未知工作区返回 404', r9.status === 404 && r9.json.code === 'unknown-workspace', JSON.stringify(r9));
-
-  // 10) 批量删除：live 跳过、其余删除
-  const r10 = await callRoute(routes, '/dsh-session-delete/delete-all', { workspaceId: 'ws-1' });
-  check('批量删除返回 200', r10.status === 200 && r10.json.ok === true, JSON.stringify(r10));
-  check('批量删除跳过 live 会话', r10.json.live === 1, JSON.stringify(r10));
-  check('批量删除实际删掉 1 个', r10.json.deleted === 1, JSON.stringify(r10));
-  check('session-bbb 目录已删除', (await exists(s2.dir)) === false);
-}
-
-/* ---------------------------------------------------------------- Client 半 */
-
-function makeDocument() {
-  function node(tag) {
-    const n = {
-      tagName: String(tag).toUpperCase(),
-      children: [],
-      parentNode: null,
-      className: '',
-      type: '',
-      disabled: false,
-      textContent: '',
-      attributes: {},
-      style: {},
-      setAttribute(k, v) {
-        n.attributes[k] = v;
-      },
-      removeAttribute(k) {
-        delete n.attributes[k];
-      },
-      appendChild(child) {
-        child.parentNode = n;
-        n.children.push(child);
-        return child;
-      },
-      removeChild(child) {
-        const i = n.children.indexOf(child);
-        if (i >= 0) n.children.splice(i, 1);
-        child.parentNode = null;
-        return child;
-      },
-      addEventListener() {},
-      removeEventListener() {},
-      focus() {},
-      querySelector() {
-        return null;
-      },
-      querySelectorAll() {
-        return [];
-      }
-    };
-    Object.defineProperty(n, 'firstChild', {
-      get() {
-        return n.children.length === 0 ? null : n.children[0];
-      }
-    });
-    return n;
+  async function restart() {
+    await shutdown();
+    sessions.clear(); agents.clear(); activities.clear();
+    await apply(ctx);
   }
-  const body = node('body');
-  const head = node('head');
-  return { body, head, createElement: (tag) => node(tag), addEventListener() {}, removeEventListener() {} };
+  async function request(action, body, { method = 'POST', raw, headers, principal = { kind: 'owner' } } = {}) {
+    if (action === 'delete-all' && Array.isArray(body?.sessionIds)) {
+      body = { archivedSessionIds: body.sessionIds.filter(id => archived.has(id)), ...body };
+    }
+    if (action === 'delete' && typeof body?.sessionId === 'string') {
+      const workspaceId = registry.list().find(ws => ws.members.has(body.sessionId))?.id ?? null;
+      body = { workspaceId, wasArchived: archived.has(body.sessionId), ...body };
+    }
+    const req = {
+      method, headers: { 'content-type': 'application/json; charset=utf-8', ...headers },
+      async *[Symbol.asyncIterator]() {
+        const bytes = Buffer.from(raw ?? JSON.stringify(body));
+        yield bytes.subarray(0, 4);
+        yield bytes.subarray(4);
+      },
+    };
+    const res = {
+      writeHead(status, headers) { this.status = status; this.headers = headers; this.headersSent = true; },
+      end(data) { this.json = JSON.parse(data); },
+    };
+    await routes.get(`/dsh-session-delete/${action}`).handler(req, res, { principal });
+    assert.match(res.headers['content-type'], /^application\/json/);
+    return { status: res.status, json: res.json };
+  }
+  await apply(ctx);
+  return {
+    routes, domainName, registry, archived, sessions, agents, activities, pending, opened, closed, reads, flushed, hooks,
+    dir, file, seed, kept, deleted, restart, release, request, single: sessionId => request('delete', { sessionId }),
+  };
 }
 
-async function clientTests() {
-  console.log('\n[Client 半]');
+function host(name, fn) {
+  test(name, async t => fn(await fixture(t)));
+}
 
-  let captured = null;
-  globalThis.window = {
-    __ModuleLoader__: {
-      load(reg) {
-        captured = reg;
-      }
+host('四条路由均要求认证，使用精确路径与有效存储域名', async ({ routes, domainName }) => {
+  assert.deepEqual(new Set(inject), new Set(['webServer', 'sessionPersistence', 'workspaceRegistry', 'sessions', 'agents', 'storageDomain']));
+  assert.equal(routes.size, 4);
+  for (const action of ['delete', ...actions]) {
+    const route = routes.get(`/dsh-session-delete/${action}`);
+    assert.equal(route.kind, 'exact');
+    assert.equal(route.auth, 'required');
+  }
+  assert.match(domainName, /^[a-z][a-z0-9_]*$/);
+});
+
+host('四条路由拒绝非 owner 请求，保留文件', async f => {
+  await f.seed('one');
+  for (const action of ['delete', ...actions]) {
+    const body = action === 'delete' ? { sessionId: 'one' } : project('one');
+    const result = await f.request(action, body, { principal: { kind: 'guest' } });
+    assert.equal(result.status, 403);
+    assert.equal(result.json.ok, false);
+  }
+  assert.equal(f.archived.size, 0);
+  await f.kept('one');
+});
+
+host('校验方法、请求来源、类型、长度、JSON 和确认快照，非法请求无副作用', async f => {
+  await f.seed('one');
+  const body = { sessionId: 'one' };
+  refused(await f.request('delete', body, { method: 'GET' }), 405, 'method');
+  for (const headers of [{ 'content-type': 'text/plain' }, { 'content-type': undefined }, { 'sec-fetch-site': 'cross-site' }]) {
+    refused(await f.request('delete', body, { headers }), 403, 'request');
+  }
+  for (const raw of ['', '{', ' '.repeat(1024 * 1024) + JSON.stringify(body)]) {
+    refused(await f.request('delete', body, { raw }), 400, 'bad-args');
+  }
+  for (const invalid of [null, {}, { sessionId: ' ' }, { sessionId: 4 }]) {
+    refused(await f.request('delete', invalid), 400, 'bad-args');
+  }
+  for (const action of actions) {
+    for (const invalid of [{ workspaceId: 'a' }, { sessionIds: ['one'] }, project('one', ''), project('one', null)]) {
+      refused(await f.request(action, invalid), 400, 'bad-args');
     }
+    refused(await f.request(action, { ...project('one'), workspaceId: 'unknown' }), 404, 'unknown-workspace');
+    report(await f.request(action, project()));
+  }
+  refused(await f.single('unknown'), 404, 'missing');
+  assert.equal(f.archived.size, 0);
+  assert.deepEqual(f.opened, []);
+  await f.kept('one');
+});
+
+host('单删未加载和无项目会话，允许版本日志与锁文件，关闭 writer 并清理归档和归属', async f => {
+  await f.seed('one');
+  await f.seed('orphan', null);
+  for (const name of ['session.lock', 'session.v3.jsonl']) await writeFile(path.join(f.dir('one'), name), 'ok');
+  for (const id of ['one', 'orphan']) report(await f.single(id), { deleted: 1 });
+  assert.deepEqual(f.opened, ['one', 'orphan']);
+  assert.deepEqual(f.closed, f.opened);
+  await f.deleted('one', 'orphan');
+});
+
+host('运行中的 agent 或活动提供者阻止单删，返回 409 和活动类别', async f => {
+  await f.seed('one');
+  f.sessions.set('one', { id: 'one' });
+  f.agents.set('one', { status: 'running' });
+  refused(await f.single('one'), 409, 'active', { activity: ['turn'] });
+  f.agents.set('one', { status: 'idle' });
+  f.activities.set('one', [{ kind: 'job' }, { kind: 'schedule' }, { kind: 'subagent' }]);
+  refused(await f.single('one'), 409, 'active', { activity: ['job', 'schedule', 'subagent'] });
+  assert.deepEqual(f.flushed, []);
+  assert.equal(f.archived.size, 0);
+  assert.equal(f.pending.size, 0);
+  await f.kept('one');
+});
+
+host('已加载的空闲会话先 flush 后记录版本，202 待删除，释放后清理', async f => {
+  const entry = await f.seed('one');
+  f.sessions.set('one', { id: 'one' });
+  f.agents.set('one', { status: 'idle' });
+  f.hooks.flush = () => { entry.revision = 'flushed'; };
+  report(await f.single('one'), { pending: 1, pendingIds: ['one'] }, 202);
+  assert.deepEqual(f.flushed, ['one']);
+  assert.deepEqual(f.pending.get('one'), { revision: 'flushed', workspaceId: 'a' });
+  assert.ok(f.archived.has('one'));
+  assert.deepEqual(f.opened, []);
+  await f.kept('one');
+  let readsBeforeWriter;
+  f.hooks.open = () => { readsBeforeWriter = [...f.reads]; };
+  await f.release('one');
+  assert.deepEqual(readsBeforeWriter, ['open:one', 'close:one']);
+  await f.deleted('one');
+  assert.deepEqual(f.closed, ['one']);
+});
+
+host('重启恢复多条待删除项，包括只有空闲 agent 的无项目会话', async f => {
+  await f.seed('loaded');
+  await f.seed('orphan', null);
+  f.sessions.set('loaded', { id: 'loaded' });
+  f.agents.set('orphan', { status: 'idle' });
+  for (const id of ['loaded', 'orphan']) report(await f.single(id), { pending: 1, pendingIds: [id] }, 202);
+  assert.equal(f.pending.get('orphan').workspaceId, null);
+  await f.kept('loaded', 'orphan');
+  await f.restart();
+  await f.deleted('loaded', 'orphan');
+});
+
+host('取消归档即撤销，重新归档、释放和重启都不会重新触发旧请求', async f => {
+  await f.seed('one');
+  f.sessions.set('one', { id: 'one' });
+  report(await f.single('one'), { pending: 1, pendingIds: ['one'] }, 202);
+  await f.registry.unarchiveSession('one');
+  assert.equal(f.pending.size, 0);
+  await f.registry.archiveSession('one');
+  await f.release('one');
+  await f.restart();
+  await f.kept('one');
+  assert.deepEqual(f.opened, []);
+});
+
+host('释放前写入新内容或重启前改变归属，保留文件并撤销旧队列项', async f => {
+  const entry = await f.seed('edited');
+  await f.seed('moved');
+  for (const id of ['edited', 'moved']) {
+    f.sessions.set(id, { id });
+    report(await f.single(id), { pending: 1, pendingIds: [id] }, 202);
+  }
+  entry.revision = 'v2';
+  await writeFile(f.file('edited'), 'new content');
+  await f.release('edited');
+  assert.equal(f.pending.has('edited'), false);
+  await f.registry.get('a').detachSession('moved');
+  f.registry.get('b').members.add('moved');
+  await f.restart();
+  assert.equal(f.pending.size, 0);
+  assert.equal(await readFile(f.file('edited'), 'utf8'), 'new content');
+  await f.kept('moved');
+});
+
+host('批量归档仅处理快照内的空闲成员，跳过运行、已归档、其他项目和新增项', async f => {
+  for (const id of ['idle', 'running', 'old', 'new']) await f.seed(id);
+  await f.seed('other', 'b');
+  f.archived.add('old');
+  f.agents.set('running', { status: 'running' });
+  f.sessions.set('idle', { id: 'idle' });
+  report(await f.request('archive-all', project('idle', 'idle', 'running', 'old', 'other')),
+    { archived: 1, active: 1, changed: 2 });
+  assert.deepEqual(f.archived, new Set(['idle', 'old']));
+  assert.equal(f.pending.size, 0);
+  await f.kept('idle', 'running', 'old', 'new', 'other');
+});
+
+host('确认后归属或归档状态变化，单删与批量删除都保留文件', async f => {
+  await f.seed('one');
+  await f.seed('two');
+  f.archived.add('two');
+  refused(await f.request('delete', { sessionId: 'one', workspaceId: 'b' }), 409, 'changed');
+  refused(await f.request('delete', { sessionId: 'two', wasArchived: false }), 409, 'changed');
+  report(await f.request('delete-all', { ...project('one', 'two'), archivedSessionIds: ['one'] }), { changed: 2 });
+  await f.kept('one', 'two');
+  assert.deepEqual(f.opened, []);
+});
+
+host('仅删已归档严格限制项目与确认范围，保留未归档、后来归档和其他项目', async f => {
+  for (const id of ['old', 'visible', 'later']) await f.seed(id);
+  await f.seed('other', 'b');
+  for (const id of ['old', 'later', 'other']) f.archived.add(id);
+  report(await f.request('delete-archived', project('old', 'old', 'visible', 'other')), { deleted: 1, changed: 2 });
+  await f.deleted('old');
+  await f.kept('visible', 'later', 'other');
+  assert.deepEqual(f.archived, new Set(['later', 'other']));
+});
+
+host('删除全部按确认快照去重，分别汇总已归档、待删除、活动、缺失、越界和失败', async f => {
+  for (const id of ['old', 'visible', 'loaded', 'active', 'bad', 'new']) await f.seed(id);
+  await f.seed('other', 'b');
+  f.registry.get('a').members.add('missing');
+  f.archived.add('old');
+  f.activities.set('active', [{ kind: 'job' }]);
+  f.sessions.set('loaded', { id: 'loaded' });
+  await writeFile(path.join(f.dir('bad'), 'note.txt'), 'keep');
+  report(await f.request('delete-all', project('old', 'visible', 'visible', 'bad', 'loaded', 'active', 'missing', 'other')),
+    { deleted: 2, pending: 1, pendingIds: ['loaded'], active: 1, missing: 1, changed: 1, failed: [{ id: 'bad', code: 'unsafe-path', archived: false }] });
+  await f.deleted('old', 'visible');
+  await f.kept('loaded', 'active', 'bad', 'new', 'other');
+  assert.deepEqual([...f.pending.keys()], ['loaded']);
+});
+
+host('拒绝相对路径、错误目录、错误头、错误日志名、缺失位置及混合目录', async f => {
+  const wrong = await f.seed('wrong');
+  await f.seed('neighbor');
+  wrong.location.path = f.file('neighbor');
+  (await f.seed('relative')).location.path = path.join('relative', 'session.v4.jsonl.zstd');
+  (await f.seed('header')).header.id = 'neighbor';
+  (await f.seed('db')).location.path = path.join(f.dir('db'), 'index.db');
+  await writeFile(path.join(f.dir('db'), 'index.db'), 'db');
+  await f.seed('folder');
+  await mkdir(path.join(f.dir('folder'), 'session.v1.jsonl'));
+  (await f.seed('no-path')).location = undefined;
+  refused(await f.single('no-path'), 500, 'no-location');
+  for (const id of ['relative', 'wrong', 'header', 'db', 'folder']) refused(await f.single(id), 500, 'unsafe-path');
+  await f.kept('wrong', 'neighbor', 'relative', 'header', 'db', 'folder', 'no-path');
+  assert.equal(f.archived.size, 0);
+  assert.deepEqual(f.opened, []);
+});
+
+host('独占 writer 冲突返回 409，不清理会话，释放后可重试', async f => {
+  await f.seed('one');
+  f.hooks.open = () => { throw namedError('SessionAlreadyOwnedError'); };
+  refused(await f.single('one'), 409, 'busy', { archived: true });
+  await f.kept('one');
+  assert.deepEqual(f.registry.get('a').sessionIds, ['one']);
+  assert.deepEqual(f.closed, []);
+  f.hooks.open = undefined;
+  report(await f.single('one'), { deleted: 1 });
+  await f.deleted('one');
+});
+
+host('已排队会话遇到 writer 冲突仍保留待办，可取消或重启重试', async f => {
+  f.hooks.open = () => { throw namedError('SessionAlreadyOwnedError'); };
+  for (const id of ['retry', 'cancel']) {
+    await f.seed(id);
+    f.sessions.set(id, { id });
+    report(await f.single(id), { pending: 1, pendingIds: [id] }, 202);
+    await f.release(id);
+    assert.deepEqual(f.pending.get(id), { revision: 'v1', workspaceId: 'a' });
+    assert.ok(f.archived.has(id));
+  }
+  await f.kept('retry', 'cancel');
+  await f.registry.unarchiveSession('cancel');
+  assert.equal(f.pending.has('cancel'), false);
+  f.hooks.open = undefined;
+  await f.restart();
+  await f.deleted('retry');
+  await f.kept('cancel');
+});
+
+host('活动检查、归档、打开 writer 或写入待删除队列失败都保留文件', async f => {
+  const fail = () => { throw new Error('模拟服务故障'); };
+  for (const [hook, code] of [['activity', 'activity-failed'], ['open', 'open-failed'], ['put', 'queue-failed']]) {
+    await f.seed(hook);
+    if (hook === 'put') f.sessions.set(hook, { id: hook });
+    f.hooks[hook] = fail;
+    refused(await f.single(hook), 500, code, hook === 'activity' ? {} : { archived: true });
+    delete f.hooks[hook];
+  }
+  await f.seed('archive');
+  f.registry.archiveSession = fail;
+  refused(await f.single('archive'), 500, 'archive-failed');
+  await f.kept('activity', 'archive', 'open', 'put');
+  assert.equal(f.pending.size, 0);
+});
+
+host('批量删除时写锁冲突的会话仍在归档中，其他会话正常处理', async f => {
+  await f.seed('locked');
+  await f.seed('free');
+  f.hooks.open = id => { if (id === 'locked') throw namedError('SessionAlreadyOwnedError'); };
+  report(await f.request('delete-all', project('locked', 'free')), {
+    deleted: 1, failed: [{ id: 'locked', code: 'busy', archived: true }],
+  });
+  assert.ok(f.archived.has('locked'));
+  await f.kept('locked');
+  await f.deleted('free');
+});
+
+host('归档时出现新活动，注册表拒绝归档与删除', async f => {
+  await f.seed('one');
+  let checks = 0;
+  f.hooks.activity = id => { if (++checks === 2) f.activities.set(id, [{ kind: 'job' }]); };
+  refused(await f.single('one'), 409, 'active', { activity: ['job'] });
+  assert.equal(f.archived.size, 0);
+  await f.kept('one');
+});
+
+host('取得 writer 期间版本、活动、归档或归属变化，关闭 writer 并保留文件', async f => {
+  const entry = await f.seed('edited');
+  for (const id of ['running', 'unarchived', 'moved']) await f.seed(id);
+  f.hooks.open = async id => {
+    if (id === 'edited') entry.revision = 'v2';
+    if (id === 'running') f.agents.set(id, { status: 'running' });
+    if (id === 'unarchived') await f.registry.unarchiveSession(id);
+    if (id === 'moved') await f.registry.get('a').detachSession(id);
   };
-  globalThis.document = makeDocument();
+  for (const id of ['edited', 'unarchived', 'moved']) {
+    refused(await f.single(id), 409, 'changed', id === 'unarchived' ? {} : { archived: true });
+  }
+  refused(await f.single('running'), 409, 'active', { activity: ['turn'], archived: true });
+  assert.deepEqual(f.closed, ['edited', 'unarchived', 'moved', 'running']);
+  await f.kept('edited', 'unarchived', 'moved', 'running');
+});
 
-  await import('../client.js');
-  check('client.js 向 __ModuleLoader__ 注册自身', captured !== null && captured.id === 'dsh-session-delete');
+host('队列提交期间先释放会话不会丢失删除，取消归档则撤销', async f => {
+  for (const id of ['released', 'cancelled']) {
+    await f.seed(id);
+    f.sessions.set(id, { id });
+  }
+  f.hooks.put = id => f.release(id);
+  report(await f.single('released'), { deleted: 1 });
+  await f.deleted('released');
+  f.hooks.put = id => f.registry.unarchiveSession(id);
+  refused(await f.single('cancelled'), 409, 'changed');
+  await f.release('cancelled');
+  assert.equal(f.pending.size, 0);
+  await f.kept('cancelled');
+});
 
-  const mod = captured.factory((name) => {
-    if (name === 'react') throw new Error('react unavailable in stub');
+host('并发同 ID 单删只有一个请求取得 writer', async f => {
+  await f.seed('one');
+  let concurrent;
+  f.hooks.open = async id => {
+    f.hooks.open = undefined;
+    concurrent = await f.single(id);
+  };
+  report(await f.single('one'), { deleted: 1 });
+  refused(concurrent, 409, 'busy', { archived: true });
+  assert.deepEqual(f.opened, ['one']);
+  await f.deleted('one');
+});
+
+// React 由宿主提供，离线测试只检查文案和注册，不执行组件或操作 DOM。
+async function loadClient() {
+  let registration;
+  const prior = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  try {
+    globalThis.window = { __ModuleLoader__: { load(module) { registration = module; } } };
+    await import('../client.js');
+  } finally {
+    if (prior) Object.defineProperty(globalThis, 'window', prior);
+    else delete globalThis.window;
+  }
+  assert.equal(registration.id, 'dsh-session-delete');
+  return registration.factory(name => {
+    assert.equal(name, 'react');
     return {};
   });
-  check('工厂导出 apply', typeof mod.apply === 'function');
-  check('工厂导出 inject 且要求 contextMenus', Array.isArray(mod.inject) && mod.inject.includes('contextMenus'), JSON.stringify(mod.inject));
+}
 
-  const registered = [];
-  const menus = {
-    register(spec) {
-      registered.push(spec);
-      return () => {};
+const client = await loadClient();
+for (const [lang, deleted, pending, undo] of [
+  ['zh', '已删除', '待删除', '取消归档'],
+  ['en', 'Deleted', 'Pending deletion', 'Unarchive'],
+]) {
+  test(`确认前不显示占用、排队或撤销提示 (${lang})`, () => {
+    for (const action of ['delete', ...actions]) {
+      const target = action === 'delete' ? 'sample-title' : 3;
+      const copy = client.confirmationText(lang, action, target);
+      assert.ok(copy.scope.includes(String(target)));
+      assert.equal(copy.note === null, action === 'delete');
+      if (action === 'archive-all') assert.equal(copy.warning, null);
+      else assert.match(copy.warning, /无法恢复|cannot be recovered/i);
+      assert.doesNotMatch(Object.values(copy).join(' '), /占用|待删除|取消归档|重试|in use|pending deletion|unarchive\b|retry/i);
     }
-  };
-  const effects = [];
-  const ctx = {
-    get(name) {
-      if (name === 'contextMenus') return menus;
-      if (name === 'locale') return { getLocale: () => ({ id: 'zh-CN' }) };
-      return undefined;
+  });
+
+  test(`只有实际排队时才显示待删除说明和对应编号 (${lang})`, () => {
+    for (const action of ['delete', 'delete-archived', 'delete-all']) {
+      const direct = client.resultText(lang, action, { ok: true, deleted: 1, pending: 0, pendingIds: [] });
+      assert.equal(direct, `${deleted} 1`);
+      const queued = client.resultText(lang, action, { ok: true, deleted: action === 'delete' ? 0 : 1, pending: 1, pendingIds: ['queued-id'] });
+      assert.ok(queued.includes(`${pending} 1`));
+      assert.equal(queued.includes(`${deleted} 0`), false);
+      if (action !== 'delete') assert.ok(queued.includes(`${deleted} 1`));
+      assert.ok(queued.includes(undo));
+      assert.ok(queued.includes('queued-id'));
+      assert.doesNotMatch(queued, /占用|still in use/i);
+    }
+  });
+}
+
+test('客户端注册三个菜单族、确认层和图标，按归属提供中英文动作', () => {
+  assert.deepEqual(new Set(client.inject), new Set(['contextMenus', 'slots']));
+  const menus = new Map(), slots = new Map();
+  let active = 'zh-CN';
+  const snapshot = { items: [
+    { workspaceId: 'a', title: 'A', path: '/a', sessionIds: ['one', 'shared'] },
+    { workspaceId: 'b', title: 'B', path: '/b', sessionIds: ['shared'] },
+  ], archivedSessionIds: [] };
+  const services = {
+    workspaces: { list: { getSnapshot: () => snapshot, subscribe() {} } },
+    locale: { getLocale: () => ({ active }) },
+    contextMenus: { register(spec) {
+      assert.ok(!menus.has(spec.target));
+      menus.set(spec.target, spec);
+      return () => menus.delete(spec.target);
+    } },
+    slots: {
+      inject(name, setup) {
+        assert.ok(['contextMenu.icon', 'shell.overlay'].includes(name));
+        return setup();
+      },
+      register(spec, component) {
+        assert.equal(typeof component, 'function');
+        const key = spec.key ?? spec.id;
+        assert.ok(!slots.has(key));
+        slots.set(key, spec.name);
+        return () => slots.delete(key);
+      },
     },
-    effect(fn, label) {
-      effects.push(label);
-      return fn();
-    }
   };
-
-  mod.apply(ctx);
-
-  check('注册了 3 个菜单贡献', registered.length === 3, 'got ' + registered.length);
-  const rowSpec = registered.find((r) => r.target === 'session');
-  const headerSpec = registered.find((r) => r.target === 'sessionHeader');
-  const workspaceSpec = registered.find((r) => r.target === 'workspace');
-  check('session（侧栏会话行）目标族已注册', rowSpec !== undefined);
-  check('sessionHeader（对话区头部）目标族已注册', headerSpec !== undefined);
-  check('workspace 目标族已注册', workspaceSpec !== undefined);
-  check('贡献带 id 与 order', rowSpec.id !== '' && typeof rowSpec.order === 'number');
-  check('两个会话入口的贡献 id 互不相同', rowSpec.id !== headerSpec.id, rowSpec.id + ' / ' + headerSpec.id);
-
-  const sessionActions = rowSpec.resolve({ sessionId: 'session-abc', displayTitle: '标题' });
-  check('session 解析出 1 个动作', Array.isArray(sessionActions) && sessionActions.length === 1);
-  check('动作为「删除会话」', sessionActions[0].label === '删除会话', sessionActions[0].label);
-  check('动作为危险样式', sessionActions[0].danger === true);
-  check('动作前有分隔线', sessionActions[0].separatorBefore === true);
-  check('动作带 run 回调', typeof sessionActions[0].run === 'function');
-  check('空目标返回空数组', rowSpec.resolve(undefined).length === 0);
-  check('缺 sessionId 返回空数组', rowSpec.resolve({ displayTitle: 'x' }).length === 0);
-
-  const headerActions = headerSpec.resolve({ sessionId: 'session-abc' });
-  check('sessionHeader 解析出 1 个动作', Array.isArray(headerActions) && headerActions.length === 1);
-  check('sessionHeader 动作为「删除会话」', headerActions[0].label === '删除会话', headerActions[0].label);
-  check('sessionHeader 缺 sessionId 返回空数组', headerSpec.resolve({}).length === 0);
-
-  const workspaceActions = workspaceSpec.resolve({ workspaceId: 'ws-1', path: 'D:/p', displayTitle: 'Test-Pro' });
-  check('workspace 解析出 2 个动作', workspaceActions.length === 2, JSON.stringify(workspaceActions.map((a) => a.id)));
-  check('第一个是归档全部', workspaceActions[0].label === '归档全部会话', workspaceActions[0].label);
-  check('第二个是删除全部', workspaceActions[1].label === '删除全部会话', workspaceActions[1].label);
-  check('删除全部为危险样式', workspaceActions[1].danger === true);
-  check('workspace 缺 id 返回空数组', workspaceSpec.resolve({ path: 'x' }).length === 0);
-
-  check('apply 注册了 effect 清理器', effects.length >= 2, effects.join(' | '));
-}
-
-/* -------------------------------------------------------------------- 运行 */
-
-try {
-  await hostTests();
-  await clientTests();
-} catch (e) {
-  failures.push('异常: ' + (e && e.stack ? e.stack : String(e)));
-}
-
-console.log('\n通过 ' + passed + ' 项，失败 ' + failures.length + ' 项');
-if (failures.length > 0) {
-  for (const f of failures) console.log(' - ' + f);
-  process.exitCode = 1;
-}
+  const disposers = [];
+  client.apply({ get: name => services[name], effect: setup => disposers.push(setup()) });
+  assert.equal(slots.get('dsh-session-delete.confirm.v0.3.1'), 'shell.overlay');
+  assert.deepEqual(new Set(menus.keys()), new Set(['workspace', 'session', 'sessionHeader']));
+  assert.equal(new Set([...menus.values()].map(spec => spec.id)).size, 3);
+  for (const { resolve, order } of menus.values()) {
+    assert.equal(typeof order, 'number');
+    for (const empty of [undefined, {}, { sessionId: ' ', workspaceId: '' }]) assert.deepEqual(resolve(empty), []);
+  }
+  for (const [locale, single, prefix, labels] of [
+    ['zh-CN', '删除会话', '本项目 · ', ['归档全部空闲会话', '仅删除已归档会话', '删除全部会话']],
+    ['en-US', 'Delete Session', 'This Project · ', ['Archive All Idle Sessions', 'Delete Archived Sessions Only', 'Delete All Sessions']],
+  ]) {
+    active = locale;
+    const bulk = menus.get('workspace').resolve({ workspaceId: 'a' });
+    assert.deepEqual(bulk.map(a => a.id), actions);
+    assert.deepEqual(bulk.map(a => a.label), labels);
+    assert.deepEqual(bulk.map(a => a.danger), [false, true, true]);
+    assert.ok(bulk[0].separatorBefore);
+    for (const target of ['session', 'sessionHeader']) {
+      const { resolve } = menus.get(target);
+      const owned = resolve({ sessionId: 'one' });
+      assert.deepEqual(owned.map(a => a.id), ['delete-session', ...actions]);
+      assert.deepEqual(owned.map(a => a.label), [single, ...labels.map(label => prefix + label)]);
+      assert.deepEqual(owned.map(a => a.danger), [true, false, true, true]);
+      assert.ok(owned[0].separatorBefore);
+      for (const item of [...bulk, ...owned]) {
+        assert.equal(typeof item.run, 'function');
+        assert.equal(slots.get(item.icon.key), 'contextMenu.icon');
+      }
+      for (const sessionId of ['orphan', 'shared']) {
+        assert.deepEqual(resolve({ sessionId }).map(a => a.id), ['delete-session']);
+      }
+    }
+  }
+  for (const dispose of disposers.reverse()) dispose();
+  assert.equal(menus.size, 0);
+  assert.equal(slots.size, 0);
+});

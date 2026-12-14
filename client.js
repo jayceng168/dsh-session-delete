@@ -1,476 +1,334 @@
-/**
- * dsh-session-delete 0.2.0 — 工作区侧栏「删除会话 / 归档全部会话 / 删除全部会话」（Client 半）
- *
- * 面向 DSH 0.3.x 重写。原 0.1.0 靠 MutationObserver 克隆菜单 DOM（认
- * `div[role="menu"]` → `div[role="presentation"]` → `div > button`），而 0.3.x 的
- * 菜单改由 `ctx.contextMenus` 数据注册渲染，DOM 里已无 role="presentation"，
- * 注入必然落空且静默失败。本版改用官方菜单服务：
- *
- *   ctx.contextMenus.register({ id, target, order, resolve })
- *     - target 是目标族字符串：'session' | 'sessionHeader' | 'workspace'
- *     - resolve 收到该目标族的 value：
- *         session       → { sessionId, displayTitle }（侧栏会话行）
- *         sessionHeader → { sessionId }（对话区头部「更多」，标题不在 value 里）
- *         workspace     → { workspaceId, path, displayTitle }（侧栏工作区行）
- *     - 返回动作数组，动作字段：
- *         { id, label, danger?, disabled?, icon?, separatorBefore?, run }
- *
- * 确认对话框仍是自绘 DOM（不依赖任何 UI 包），成功后走同源 fetch 调 Host 半。
- * 注册 id 必须与组合行 name 完全一致：'dsh-session-delete'。
- */
+/* Project and session menu contributions for DSH 0.3.x. */
 window.__ModuleLoader__.load({
 	id: "dsh-session-delete",
-	factory: (require) => {
-		var module = { exports: {} };
-		var exports = module.exports;
-		var MODULE = "[dsh-session-delete]";
-
-		var DICT = {
+	factory(require) {
+		const React = require("react");
+		const h = React.createElement;
+		const bulk = ["archive-all", "delete-archived", "delete-all"];
+		const text = {
 			zh: {
-				deleteSession: "删除会话",
-				archiveAll: "归档全部会话",
-				deleteAll: "删除全部会话",
-				delTitle: "删除会话",
-				delBody: function (t) {
-					return "将永久删除会话“" + t + "”的全部本地记录（含日志文件），不可恢复。";
+				delete: "删除会话",
+				"archive-all": "归档全部空闲会话",
+				"delete-archived": "仅删除已归档会话",
+				"delete-all": "删除全部会话",
+				project: "本项目 · ",
+				scope: {
+					delete: name => `仅删除会话“${name}”。`,
+					"archive-all": n => `共 ${n} 个未归档会话。只归档其中的空闲会话，保留全部记录。`,
+					"delete-archived": n => `仅删除这 ${n} 个已归档会话。未归档会话不受影响。`,
+					"delete-all": n => `删除本项目的全部 ${n} 个会话，包括已归档会话。`
 				},
-				archTitle: "归档全部会话",
-				archBody: function (l) {
-					return "将归档工作区“" + l + "”下全部未归档的会话。归档的会话不再显示，但记录保留。";
-				},
-				delAllTitle: "删除全部会话",
-				delAllBody: function (l) {
-					return "将永久删除工作区“" + l + "”下全部会话（含已归档）的本地记录，不可恢复。正在运行的会话将被跳过。";
-				},
-				cancel: "取消",
-				ok: "好的",
-				busy: "处理中…",
-				errLive: "该会话正在本进程中运行或已被打开，无法删除。请先关闭该会话再试。",
-				errMissing: "未找到该会话的持久化记录（可能从未写入磁盘）。",
-				errWorkspace: "未找到该工作区。",
-				errUnsafe: "拒绝删除：会话目录布局与预期不符，为避免误删已中止。",
-				errRm: "删除会话文件失败。",
-				errNetwork: "请求失败（服务不可达）。",
-				errUnknown: "操作失败。",
-				archResult: function (n, f) {
-					return "已归档 " + n + " 个会话。" + (f > 0 ? "失败 " + f + " 个。" : "");
-				},
-				delAllResult: function (d, lv, f) {
-					return "已删除 " + d + " 个" + (lv > 0 ? "，跳过运行中 " + lv + " 个" : "") + (f > 0 ? "，失败 " + f + " 个" : "") + "。";
+				keep: "跳过有活动的会话。状态或归属发生变化的会话将保留。",
+				warning: "删除完成后，本地会话记录和日志将无法恢复。",
+				pendingHelp: "以下会话已归档，尚未删除。DSH 释放会话或下次启动时会重试。删除前可在归档列表中选择“取消归档”来撤销。",
+				empty: "本项目没有符合条件的会话。",
+				archivedButNotDeleted: "会话仍在归档列表中。",
+				cancel: "取消", close: "关闭", busy: "处理中…",
+				counts: { archived: "已归档", deleted: "已删除", pending: "待删除", active: "有活动，已跳过", changed: "已更改，已保留", missing: "未找到", failed: "失败", warnings: "警告" },
+				activity: { job: "后台任务", turn: "对话轮次", subagent: "子代理", schedule: "定时任务" },
+				errors: {
+					forbidden: "仅 DSH 所有者可执行此操作。",
+					"list-failed": "无法保存或读取会话日志，请检查存储后再试。",
+					"open-failed": "无法打开会话日志。请在归档列表核对后重试。",
+					"queue-failed": "未能保存待删除请求。请在归档列表核对后重试。",
+					"cleanup-failed": "日志已删除，但列表更新失败，请刷新后核对。",
+					"close-failed": "关闭日志时出错，请重启后核对。",
+					active: "会话仍有活动，请待活动结束后再试。",
+					missing: "未找到会话记录。",
+					changed: "会话状态或所属项目已更改，已保留。",
+					"unsafe-path": "会话目录与预期不符，已拒绝删除。",
+					"no-location": "无法确定会话的存储位置。",
+					"no-dir": "找不到会话目录。",
+					"activity-failed": "无法核实活动状态，已保留会话。",
+					busy: "另一项操作正在进行，请稍后再试。",
+					"archive-failed": "归档失败。",
+					"rm-failed": "删除会话文件失败。",
+					"unknown-workspace": "无法确认项目及其会话范围。请刷新后重新选择项目。",
+					network: "无法确认操作结果。请刷新并检查会话状态。",
+					unknown: "操作失败。"
 				}
 			},
 			en: {
-				deleteSession: "Delete Session",
-				archiveAll: "Archive All Sessions",
-				deleteAll: "Delete All Sessions",
-				delTitle: "Delete session",
-				delBody: function (t) {
-					return "Permanently delete all local records (including the log file) of session “" + t + "”. This cannot be undone.";
+				delete: "Delete Session",
+				"archive-all": "Archive All Idle Sessions",
+				"delete-archived": "Delete Archived Sessions Only",
+				"delete-all": "Delete All Sessions",
+				project: "This Project · ",
+				scope: {
+					delete: name => `Delete only the session “${name}”.`,
+					"archive-all": n => `Archive idle sessions among the ${n} unarchived sessions. All records will be kept.`,
+					"delete-archived": n => `Delete only the ${n} archived sessions. Unarchived sessions will be kept.`,
+					"delete-all": n => `Delete all ${n} sessions in this project, including archived sessions.`
 				},
-				archTitle: "Archive all sessions",
-				archBody: function (l) {
-					return "Archive every unarchived session in workspace “" + l + "”. Archived sessions are hidden but kept.";
-				},
-				delAllTitle: "Delete all sessions",
-				delAllBody: function (l) {
-					return "Permanently delete all sessions (archived included) in workspace “" + l + "”. Running sessions are skipped. This cannot be undone.";
-				},
-				cancel: "Cancel",
-				ok: "OK",
-				busy: "Working…",
-				errLive: "This session is live in the current process and cannot be deleted. Close it first.",
-				errMissing: "No persisted record found for this session.",
-				errWorkspace: "Workspace not found.",
-				errUnsafe: "Refused: the session directory does not match the expected layout, so nothing was deleted.",
-				errRm: "Failed to remove session files.",
-				errNetwork: "Request failed (service unreachable).",
-				errUnknown: "Operation failed.",
-				archResult: function (n, f) {
-					return "Archived " + n + " session(s)." + (f > 0 ? " Failed: " + f + "." : "");
-				},
-				delAllResult: function (d, lv, f) {
-					return "Deleted " + d + "." + (lv > 0 ? " Skipped running: " + lv + "." : "") + (f > 0 ? " Failed: " + f + "." : "");
+				keep: "Sessions with activity or changes to their status or project will be skipped.",
+				warning: "Once deleted, local session records and logs cannot be recovered.",
+				pendingHelp: "These sessions are archived and awaiting deletion. DSH will retry when it releases them or next starts. Unarchive a session before deletion to cancel.",
+				empty: "No sessions in this project match the selected scope.",
+				archivedButNotDeleted: " The session remains archived.",
+				cancel: "Cancel", close: "Close", busy: "Working…",
+				counts: { archived: "Archived", deleted: "Deleted", pending: "Pending deletion", active: "Skipped (active)", changed: "Kept (changed)", missing: "Missing", failed: "Failed", warnings: "Warnings" },
+				activity: { job: "background job", turn: "turn", subagent: "subagent", schedule: "scheduled task" },
+				errors: {
+					forbidden: "Only the DSH owner can perform this action.",
+					"list-failed": "Could not save or read the session log. Check storage and retry.",
+					"open-failed": "Could not open the log. Check the archive before retrying.",
+					"queue-failed": "Could not save the deletion request. Check the archive before retrying.",
+					"cleanup-failed": "Log deleted, but the list could not be updated. Refresh to check.",
+					"close-failed": "Could not close the log. Restart to check its status.",
+					active: "This session still has activity. Try again once it finishes.",
+					missing: "No session record found.",
+					changed: "Session status or project changed. The session was kept.",
+					"unsafe-path": "Deletion refused because the session directory layout is unexpected.",
+					"no-location": "Could not determine where this session is stored.",
+					"no-dir": "Session directory not found.",
+					"activity-failed": "Could not verify activity. The session was kept.",
+					busy: "Another operation is in progress. Try again later.",
+					"archive-failed": "Could not archive the session.",
+					"rm-failed": "Could not delete session files.",
+					"unknown-workspace": "Could not verify this project and its sessions. Refresh and select the project again.",
+					network: "Could not confirm the outcome. Refresh and check the session status.",
+					unknown: "Operation failed."
 				}
 			}
 		};
 
-		/** 读服务：优先 ctx.get(name)，退回 ctx[name]。 */
-		function service(ctx, name) {
-			try {
-				if (typeof ctx.get === "function") {
-					var v = ctx.get(name);
-					if (v !== undefined && v !== null) return v;
-				}
-			} catch (e) {}
-			try {
-				var direct = ctx[name];
-				if (direct !== undefined && direct !== null) return direct;
-			} catch (e) {}
-			return null;
+		function errorText(L, { code, activity, archived }) {
+			let message = Object.hasOwn(L.errors, code) ? L.errors[code] : L.errors.unknown;
+			if (archived === true) message += L.archivedButNotDeleted;
+			const details = code === "active" && Array.isArray(activity)
+				? activity.map(key => L.activity[key] || key).join(", ") : "";
+			return details ? `${message} (${details})` : message;
 		}
 
-		function detectLang(ctx) {
-			try {
-				var locale = service(ctx, "locale");
-				if (locale !== null && typeof locale.getLocale === "function") {
-					var snap = locale.getLocale();
-					var id = typeof snap === "string" ? snap : snap !== null && snap !== undefined && typeof snap.id === "string" ? snap.id : "";
-					if (id.toLowerCase().indexOf("en") === 0) return "en";
-				}
-			} catch (e) {}
-			return "zh";
+		function confirmationText(language, action, target) {
+			const L = text[language];
+			return {
+				scope: L.scope[action](target),
+				warning: action === "archive-all" ? null : L.warning,
+				note: action === "delete" ? null : L.keep
+			};
 		}
 
-		/** 同源 fetch 调 Host 半；网络异常返回 null。 */
-		async function callApi(path, body) {
-			var r;
+		function resultText(language, action, response) {
+			const L = text[language];
+			if (response?.ok !== true) return errorText(L, response || { code: "network" });
+			const primary = action === "archive-all" ? "archived" : "deleted";
+			const lines = [];
+			for (const [key, label] of Object.entries(L.counts)) {
+				const value = response[key];
+				const count = Array.isArray(value) ? value.length : value || 0;
+				if (count || (key === primary && !response.pending)) lines.push(`${label} ${count}`);
+			}
+			if (response.pending > 0) lines.push(L.pendingHelp, ...(response.pendingIds ?? []));
+			for (const item of (response.failed || []).slice(0, 5)) {
+				lines.push(`${item.id} — ${errorText(L, item)}`);
+			}
+			for (const warning of (response.warnings || []).slice(0, 5)) {
+				if (typeof warning === "string") lines.push(warning);
+				else if (warning?.code) lines.push(`${warning.id} — ${errorText(L, warning)}`);
+			}
+			return lines.join("\n");
+		}
+
+		async function submit({ action, body }) {
 			try {
-				r = await fetch(path, {
-					method: "POST",
-					headers: { "content-type": "application/json" },
-					body: JSON.stringify(body)
+				const response = await fetch(`/dsh-session-delete/${action}`, {
+					method: "POST", mode: "same-origin", signal: AbortSignal.timeout(120000),
+					headers: { "content-type": "application/json" }, body: JSON.stringify(body)
 				});
-			} catch (e) {
-				return null;
+				return await response.json();
+			} catch {
+				return { ok: false, code: "network" };
 			}
-			try {
-				return await r.json();
-			} catch (e) {
-				return null;
-			}
+		}
+
+		const styles = `
+			.dsh-sesdel {pointer-events:auto;box-sizing:border-box;position:fixed;inset:0;margin:auto;width:min(440px,calc(100vw - 32px));max-height:calc(100dvh - 32px);overflow:auto;padding:20px;background:var(--dsw-alias-bg-overlay);color:var(--dsw-alias-label-primary);border:1px solid var(--dsw-alias-border-l1);border-radius:14px;font:inherit;font-size:14px;line-height:1.55;overflow-wrap:anywhere}
+			.dsh-sesdel::backdrop {background:color-mix(in srgb,var(--dsw-alias-label-primary) 30%,transparent);pointer-events:auto}
+			.dsh-sesdel h2 {font-size:16px;font-weight:600;margin:0 0 12px}
+			.dsh-sesdel p {margin:8px 0;white-space:pre-wrap}
+			.dsh-sesdel small {display:block;color:var(--dsw-alias-label-secondary);font-size:13px}
+			.dsh-sesdel footer {display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin-top:18px}
+			.dsh-sesdel button {color:inherit;font:inherit;background:transparent;border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:5px 12px;cursor:pointer;min-width:72px}
+			.dsh-sesdel button:focus-visible {outline:2px solid var(--dsw-alias-brand-primary);outline-offset:2px}
+			.dsh-sesdel button:hover {background:var(--dsw-alias-bg-layer-2)}
+			.dsh-sesdel button:disabled {opacity:.6;cursor:wait}
+			.dsh-sesdel .confirm {color:var(--dsw-alias-brand-primary);border-color:currentColor;font-weight:600}
+			.dsh-sesdel .danger {color:var(--dsw-alias-state-error-primary)}
+			.dsh-sesdel progress {width:100%;accent-color:var(--dsw-alias-brand-primary)}
+		`;
+
+		// Native modality confines Tab and restores focus on close, including slot teardown.
+		function Confirm({ state, close, confirm }) {
+			const { L, action, project, copy, result, busy, error } = state;
+			const danger = action !== "archive-all";
+			const dialog = React.useRef(null);
+			const cancel = React.useRef(null);
+			const progress = React.useRef(null);
+			const titleId = React.useId();
+			React.useLayoutEffect(() => {
+				const node = dialog.current;
+				node.showModal();
+				return () => node.close();
+			}, []);
+			React.useLayoutEffect(() => {
+				(busy ? progress : cancel).current?.focus();
+			}, [busy, result]);
+			return h("dialog", {
+				ref: dialog, className: "dsh-sesdel", "aria-labelledby": titleId,
+				"aria-describedby": `${titleId}-body`, "aria-busy": !!busy,
+				onCancel(event) { event.preventDefault(); close(); },
+				onKeyDown(event) {
+					if (event.key !== "Escape") return;
+					event.preventDefault();
+					event.stopPropagation();
+					close();
+				}
+			},
+				h("style", null, styles),
+				h("h2", { id: titleId }, L[action]),
+				h("div", { id: `${titleId}-body` },
+					project && h("p", null, h("strong", null, project.title), h("small", null, project.path)),
+					result ? h("p", { role: error ? "alert" : "status", className: error ? "danger" : undefined }, result) :
+						h(React.Fragment, null,
+							h("p", null, copy.scope),
+							copy.warning && h("p", { className: "danger" }, copy.warning),
+							copy.note && h("small", null, copy.note)
+						),
+					busy && h("progress", { tabIndex: -1, ref: progress, "aria-label": L.busy })
+				),
+				h("footer", null,
+					h("button", { type: "button", ref: cancel, disabled: !!busy, onClick: close }, result ? L.close : L.cancel),
+					!result && h("button", { type: "button", className: danger ? "confirm danger" : "confirm", disabled: !!busy, onClick: confirm }, busy ? L.busy : L[action])
+				)
+			);
+		}
+
+		const validId = value => typeof value === "string" && value.trim() !== "";
+		function uniqueProject(snapshot, matches) {
+			if (!Array.isArray(snapshot?.items) || (snapshot.phase && snapshot.phase !== "ready") || snapshot.state === "error") return;
+			const rows = snapshot.items.filter(row => Array.isArray(row?.sessionIds) && matches(row));
+			if (rows.length === 1 && validId(rows[0].workspaceId)) return rows[0];
 		}
 
 		function apply(ctx) {
-			if (typeof document === "undefined" || document.body === null) return;
-
-			var L = DICT[detectLang(ctx)] || DICT.zh;
-
-			var menus = service(ctx, "contextMenus");
-			if (menus === null || typeof menus.register !== "function") {
-				console.warn(MODULE, "contextMenus 服务不可用，菜单项未注册（DSH 版本过旧？）");
-				return;
+			const menus = ctx.get?.("contextMenus") ?? ctx.contextMenus;
+			const slots = ctx.get?.("slots") ?? ctx.slots;
+			const workspaces = () => ctx.get?.("workspaces")?.list;
+			function language() {
+				const locale = ctx.get?.("locale")?.getLocale?.();
+				return /^en/i.test(locale?.active ?? locale?.id ?? locale) ? "en" : "zh";
 			}
 
-			/* ---- 样式：自挂 <style data-plugin="dsh-session-delete">，随插件卸载移除 ---- */
-			var styleTag = document.createElement("style");
-			styleTag.setAttribute("data-plugin", "dsh-session-delete");
-			styleTag.textContent = [
-				".sesdel-overlay{position:fixed;inset:0;z-index:99999;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;}",
-				".sesdel-modal{min-width:340px;max-width:460px;background:var(--dsw-alias-button-elevated-fill,#fff);color:var(--dsw-alias-label-primary,#1a1a1a);border:1px solid var(--dsw-alias-border-l,rgba(0,0,0,.08));border-radius:12px;padding:20px;box-shadow:0 12px 40px rgba(0,0,0,.28);}",
-				".sesdel-title{font-size:16px;font-weight:600;margin:0 0 8px;}",
-				".sesdel-body{font-size:13px;line-height:20px;color:var(--dsw-alias-label-secondary,#555);margin:0;white-space:pre-wrap;word-break:break-all;}",
-				".sesdel-error{font-size:12px;line-height:18px;color:var(--dsw-alias-state-error-primary,#d92d20);margin:8px 0 0;white-space:pre-wrap;word-break:break-all;}",
-				".sesdel-footer{display:flex;justify-content:flex-end;gap:8px;margin-top:18px;}",
-				".sesdel-btn{min-width:76px;height:30px;padding:0 12px;border-radius:8px;font-size:13px;cursor:pointer;border:1px solid var(--dsw-alias-border-l,rgba(9,9,11,.2));background:transparent;color:inherit;}",
-				".sesdel-btn:hover{background:var(--dsw-alias-interactive-bg-hover,rgba(0,0,0,.05));}",
-				".sesdel-btn-primary{background:var(--dsw-alias-state-business-primary,#2f6fed);border-color:transparent;color:var(--dsw-alias-label-primary-inverted,#fff);}",
-				".sesdel-btn-primary.sesdel-danger{background:var(--dsw-alias-state-error-primary,#d92d20);}",
-				".sesdel-btn-primary:disabled{opacity:.55;cursor:default;}"
-			].join("\n");
-			document.head.appendChild(styleTag);
+			// The request and its progress survive a remount of the overlay entry.
+			let state = null;
+			const listeners = new Set();
+			function subscribe(listener) {
+				listeners.add(listener);
+				return () => listeners.delete(listener);
+			}
+			function update(next) {
+				state = next;
+				for (const listener of listeners) listener();
+			}
+			function close() { if (!state?.busy) update(null); }
+			async function confirm() {
+				if (!state?.body || state.busy || state.result) return;
+				const request = state;
+				update({ ...request, busy: true });
+				const response = await submit(request);
+				const result = resultText(request.language, request.action, response);
+				update({ ...request, result, error: !response?.ok || !!response.failed?.length });
+			}
+			function Overlay() {
+				const current = React.useSyncExternalStore(subscribe, () => state);
+				return current && h(Confirm, { state: current, close, confirm });
+			}
+			ctx.effect(() => slots.inject("shell.overlay", () =>
+				slots.register({ name: "shell.overlay", id: "dsh-session-delete.confirm.v0.3.1" }, Overlay)));
 
-			var openModalClose = null;
-
-			function openConfirm(cfg) {
-				if (openModalClose !== null) openModalClose();
-				var overlay = document.createElement("div");
-				overlay.className = "sesdel-overlay";
-				var modal = document.createElement("div");
-				modal.className = "sesdel-modal";
-				modal.setAttribute("role", "dialog");
-				modal.setAttribute("aria-modal", "true");
-				var title = document.createElement("div");
-				title.className = "sesdel-title";
-				title.textContent = cfg.title;
-				var body = document.createElement("div");
-				body.className = "sesdel-body";
-				body.textContent = cfg.body;
-				var err = document.createElement("div");
-				err.className = "sesdel-error";
-				err.setAttribute("role", "alert");
-				var footer = document.createElement("div");
-				footer.className = "sesdel-footer";
-				var btnCancel = document.createElement("button");
-				btnCancel.type = "button";
-				btnCancel.className = "sesdel-btn";
-				btnCancel.textContent = L.cancel;
-				var btnOk = document.createElement("button");
-				btnOk.type = "button";
-				btnOk.className = "sesdel-btn sesdel-btn-primary" + (cfg.danger ? " sesdel-danger" : "");
-				btnOk.textContent = cfg.confirm;
-				footer.appendChild(btnCancel);
-				footer.appendChild(btnOk);
-				modal.appendChild(title);
-				modal.appendChild(body);
-				modal.appendChild(err);
-				modal.appendChild(footer);
-				overlay.appendChild(modal);
-
-				function close() {
-					document.removeEventListener("keydown", onKey);
-					if (overlay.parentNode !== null) overlay.parentNode.removeChild(overlay);
-					if (openModalClose === close) openModalClose = null;
+			function icon(name, path) {
+				const key = `dsh-session-delete.${name}`;
+				function Icon() {
+					return h("svg", { width: 16, height: 16, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: 1.3, strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": true }, h("path", { d: path }));
 				}
-				function onKey(e) {
-					if (e.key === "Escape") close();
-				}
-				overlay.addEventListener("click", function (e) {
-					if (e.target === overlay) close();
-				});
-				document.addEventListener("keydown", onKey);
-				btnCancel.addEventListener("click", close);
-				btnOk.addEventListener("click", async function () {
-					btnOk.disabled = true;
-					btnOk.textContent = L.busy;
-					err.textContent = "";
-					try {
-						var outcome = await cfg.run();
-						if (typeof outcome === "string" && outcome !== "") {
-							err.textContent = outcome;
-							btnOk.disabled = false;
-							btnOk.textContent = cfg.confirm;
+				ctx.effect(() => slots.inject("contextMenu.icon", () => slots.register({ name: "contextMenu.icon", key }, Icon)));
+				return { key };
+			}
+			const trash = icon("trash", "M2.5 4.2h11M6.3 2h3.4M4.2 4.2l.6 8.6c0 .7.6 1.2 1.2 1.2h4c.7 0 1.2-.5 1.2-1.2l.6-8.6M6.5 7v4.2M9.5 7v4.2");
+			const archive = icon("archive", "M2.2 4.3h11.6M3.2 4.3v7.7c0 .9.7 1.6 1.6 1.6h6.4c.9 0 1.6-.7 1.6-1.6V4.3M6.4 7.8h3.2M2.2 4.3l.9-2.1h9.8l.9 2.1");
+
+			function projectActions(workspaceId, sessionId) {
+				const lang = language();
+				const L = text[lang];
+				return bulk.map(action => ({
+					id: action, label: (sessionId ? L.project : "") + L[action],
+					danger: action !== "archive-all", separatorBefore: action === "archive-all",
+					icon: action === "archive-all" ? archive : trash,
+					run() {
+						if (state) return;
+						// Recheck the original target, then freeze only the displayed scope.
+						const snapshot = workspaces()?.getSnapshot();
+						const project = uniqueProject(snapshot, row => row.workspaceId === workspaceId);
+						const owner = sessionId && uniqueProject(snapshot, row => row.sessionIds.includes(sessionId));
+						if (!project || (sessionId && owner !== project) || !validId(project.title) || !validId(project.path) ||
+							!Array.isArray(snapshot.archivedSessionIds) || !project.sessionIds.every(validId)) {
+							update({ L, action, result: L.errors["unknown-workspace"], error: true });
 							return;
 						}
-						if (outcome !== null && typeof outcome === "object" && typeof outcome.done === "string") {
-							body.textContent = outcome.done;
-							while (footer.firstChild !== null) footer.removeChild(footer.firstChild);
-							var okBtn = document.createElement("button");
-							okBtn.type = "button";
-							okBtn.className = "sesdel-btn sesdel-btn-primary";
-							okBtn.textContent = L.ok;
-							okBtn.addEventListener("click", close);
-							footer.appendChild(okBtn);
-							okBtn.focus();
+						const archived = new Set(snapshot.archivedSessionIds);
+						const sessionIds = [...new Set(project.sessionIds)].filter(id =>
+							action === "delete-all" || archived.has(id) === (action === "delete-archived"));
+						const copy = confirmationText(lang, action, sessionIds.length);
+						if (!sessionIds.length) update({ L, action, project, result: L.empty });
+						else {
+							const body = { workspaceId, sessionIds };
+							if (action === "delete-all") body.archivedSessionIds = sessionIds.filter(id => archived.has(id));
+							update({ L, language: lang, action, project, copy, body });
+						}
+					}
+				}));
+			}
+
+			function sessionActions(value) {
+				if (!validId(value?.sessionId)) return [];
+				const { sessionId } = value;
+				const lang = language();
+				const L = text[lang];
+				const owner = () => uniqueProject(workspaces()?.getSnapshot(), row => row.sessionIds.includes(sessionId));
+				const actions = [{
+					id: "delete-session", label: L.delete, danger: true, separatorBefore: true, icon: trash,
+					run() {
+						if (state) return;
+						const copy = confirmationText(lang, "delete", value.displayTitle || value.title || sessionId);
+						const snapshot = workspaces()?.getSnapshot();
+						const current = uniqueProject(snapshot, row => row.sessionIds.includes(sessionId));
+						if (!Array.isArray(snapshot?.archivedSessionIds) || !Array.isArray(snapshot.items) ||
+							(snapshot.phase && snapshot.phase !== "ready") || snapshot.state === "error" ||
+							(!current && snapshot.items.some(row => row.sessionIds?.includes(sessionId)))) {
+							update({ L, action: "delete", result: L.errors["unknown-workspace"], error: true });
 							return;
 						}
-						close();
-					} catch (e2) {
-						err.textContent = e2 !== null && e2 !== undefined && e2.message ? String(e2.message) : String(e2);
-						btnOk.disabled = false;
-						btnOk.textContent = cfg.confirm;
+						const body = { sessionId, workspaceId: current?.workspaceId ?? null, wasArchived: snapshot.archivedSessionIds.includes(sessionId) };
+						update({ L, language: lang, action: "delete", project: current, copy, body });
 					}
-				});
-				openModalClose = close;
-				document.body.appendChild(overlay);
-				btnOk.focus();
+				}];
+				const project = owner();
+				return project ? actions.concat(projectActions(project.workspaceId, sessionId)) : actions;
 			}
 
-			function errorText(res) {
-				if (res === null || res === undefined) return L.errNetwork;
-				if (res.code === "live") return L.errLive;
-				if (res.code === "missing") return L.errMissing;
-				if (res.code === "unknown-workspace") return L.errWorkspace;
-				if (res.code === "unsafe-path" || res.code === "no-location" || res.code === "no-dir") {
-					return L.errUnsafe + (res.detail ? "\n" + String(res.detail).slice(0, 300) : "");
-				}
-				if (res.code === "rm-failed" || res.code === "list-failed") {
-					return L.errRm + (res.detail ? "\n" + String(res.detail).slice(0, 300) : "");
-				}
-				return L.errUnknown + (res.code ? " (" + String(res.code) + ")" : "");
+			function register(target, id, order, resolve) {
+				ctx.effect(() => menus.register({
+					id: `dsh-session-delete.${id}`, target, order, resolve,
+					observe: () => [workspaces(), ctx.get?.("locale")].filter(source => source?.subscribe && source.getSnapshot)
+				}));
 			}
-
-			/* ---- 图标：可选。拿不到 react 或 slots 就退化为无图标，不影响功能 ---- */
-			var icons = { trash: undefined, archive: undefined };
-			(function initIcons() {
-				var React = null;
-				try {
-					React = require("react");
-				} catch (e) {
-					React = null;
-				}
-				if (React === null) return;
-				var slots = service(ctx, "slots");
-				if (slots === null || typeof slots.inject !== "function" || typeof slots.register !== "function") return;
-
-				function make(d) {
-					return function Icon() {
-						return React.createElement(
-							"svg",
-							{
-								width: 16,
-								height: 16,
-								viewBox: "0 0 16 16",
-								fill: "none",
-								stroke: "currentColor",
-								strokeWidth: 1.3,
-								strokeLinecap: "round",
-								strokeLinejoin: "round",
-								"aria-hidden": "true"
-							},
-							React.createElement("path", { d: d })
-						);
-					};
-				}
-
-				function register(key, d) {
-					try {
-						ctx.effect(function () {
-							return slots.inject("contextMenu.icon", function () {
-								return slots.register({ name: "contextMenu.icon", key: key }, make(d));
-							});
-						}, "dsh-session-delete icon " + key);
-						return { key: key };
-					} catch (e) {
-						console.warn(MODULE, "图标注册失败", key, e);
-						return undefined;
-					}
-				}
-
-				icons.trash = register(
-					"dsh-session-delete.trash",
-					"M2.5 4.2h11M6.3 2h3.4M4.2 4.2l.6 8.6c0 .7.6 1.2 1.2 1.2h4c.7 0 1.2-.5 1.2-1.2l.6-8.6M6.5 7v4.2M9.5 7v4.2"
-				);
-				icons.archive = register(
-					"dsh-session-delete.archive",
-					"M2.2 4.3h11.6M3.2 4.3v7.7c0 .9.7 1.6 1.6 1.6h6.4c.9 0 1.6-.7 1.6-1.6V4.3M6.4 7.8h3.2M2.2 4.3l.9-2.1h9.8l.9 2.1"
-				);
-			})();
-
-			function confirmDeleteSession(value) {
-				var name = typeof value.displayTitle === "string" && value.displayTitle !== "" ? value.displayTitle : typeof value.title === "string" && value.title !== "" ? value.title : value.sessionId;
-				openConfirm({
-					title: L.delTitle,
-					body: L.delBody(name),
-					confirm: L.deleteSession,
-					danger: true,
-					run: async function () {
-						var res = await callApi("/dsh-session-delete/delete", { sessionId: value.sessionId });
-						if (res !== null && res !== undefined && res.ok) return null;
-						return errorText(res);
-					}
-				});
-			}
-
-			function confirmArchiveAll(value) {
-				var name = typeof value.displayTitle === "string" && value.displayTitle !== "" ? value.displayTitle : value.path || value.workspaceId;
-				openConfirm({
-					title: L.archTitle,
-					body: L.archBody(name),
-					confirm: L.archiveAll,
-					danger: false,
-					run: async function () {
-						var res = await callApi("/dsh-session-delete/archive-all", { workspaceId: value.workspaceId });
-						if (res === null || res === undefined || !res.ok) return errorText(res);
-						return { done: L.archResult(res.archived || 0, (res.failed || []).length) };
-					}
-				});
-			}
-
-			function confirmDeleteAll(value) {
-				var name = typeof value.displayTitle === "string" && value.displayTitle !== "" ? value.displayTitle : value.path || value.workspaceId;
-				openConfirm({
-					title: L.delAllTitle,
-					body: L.delAllBody(name),
-					confirm: L.deleteAll,
-					danger: true,
-					run: async function () {
-						var res = await callApi("/dsh-session-delete/delete-all", { workspaceId: value.workspaceId });
-						if (res === null || res === undefined || !res.ok) return errorText(res);
-						return { done: L.delAllResult(res.deleted || 0, res.live || 0, (res.failed || []).length) };
-					}
-				});
-			}
-
-			/* ---- 菜单注册：数据贡献，随插件卸载自动撤销 ---- */
-			ctx.effect(function () {
-				var disposers = [];
-
-				// 侧栏会话行与对话区头部共用同一组动作；value 里 sessionId 是唯一必需字段。
-				function sessionActions(value) {
-					if (value === null || value === undefined) return [];
-					if (typeof value.sessionId !== "string" || value.sessionId === "") return [];
-					return [
-						{
-							id: "delete-session",
-							label: L.deleteSession,
-							danger: true,
-							separatorBefore: true,
-							icon: icons.trash,
-							run: function () {
-								confirmDeleteSession(value);
-							}
-						}
-					];
-				}
-
-				function add(spec) {
-					try {
-						disposers.push(menus.register(spec));
-					} catch (e) {
-						console.error(MODULE, "菜单注册失败:", spec.id, e);
-					}
-				}
-
-				// 侧栏会话行：dsh-client-ui-workspace 的 contextMenu.button 传的是
-				// { kind: 'session', value: { sessionId, displayTitle } }。
-				add({
-					id: "dsh-session-delete.delete-session",
-					target: "session",
-					order: 700,
-					resolve: sessionActions
-				});
-
-				// 对话区头部「更多」：dsh-client-ui-conversation 传的是
-				// { kind: 'sessionHeader', value: { sessionId } }，只有 id 没有标题。
-				add({
-					id: "dsh-session-delete.delete-session-header",
-					target: "sessionHeader",
-					order: 700,
-					resolve: sessionActions
-				});
-
-				add({
-					id: "dsh-session-delete.workspace-actions",
-					target: "workspace",
-					order: 1000,
-					resolve: function (value) {
-						if (value === null || value === undefined) return [];
-						if (typeof value.workspaceId !== "string" || value.workspaceId === "") return [];
-						return [
-							{
-								id: "archive-all",
-								label: L.archiveAll,
-								separatorBefore: true,
-								icon: icons.archive,
-								run: function () {
-									confirmArchiveAll(value);
-								}
-							},
-							{
-								id: "delete-all",
-								label: L.deleteAll,
-								danger: true,
-								icon: icons.trash,
-								run: function () {
-									confirmDeleteAll(value);
-								}
-							}
-						];
-					}
-				});
-
-				return function () {
-					for (var i = 0; i < disposers.length; i++) {
-						try {
-							disposers[i]();
-						} catch (e) {}
-					}
-					disposers.length = 0;
-				};
-			}, "dsh-session-delete menus");
-
-			ctx.effect(function () {
-				return function () {
-					if (openModalClose !== null) openModalClose();
-					if (styleTag.parentNode !== null) styleTag.parentNode.removeChild(styleTag);
-				};
-			}, "dsh-session-delete cleanup");
-
-			console.log(MODULE, "client ready (0.2.0, contextMenus)");
+			register("session", "delete-session", 700, sessionActions);
+			register("sessionHeader", "delete-session-header", 700, sessionActions);
+			register("workspace", "workspace-actions", 1000, value =>
+				validId(value?.workspaceId) ? projectActions(value.workspaceId) : []);
 		}
 
-		exports.apply = apply;
-		exports.inject = ["contextMenus"];
-		return module.exports;
+		return { inject: ["contextMenus", "slots"], apply, confirmationText, resultText };
 	}
 });

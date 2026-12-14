@@ -1,78 +1,54 @@
 # dsh-session-delete
 
-DSH（DeepSeek Harness）插件：给侧栏会话行、对话区头部和工作区行补上会话删除 / 归档能力。
+DSH 0.3.x 会话管理插件。右键侧栏中的项目名，或打开项目的「更多」菜单，即可批量处理这个项目的会话。
 
-| 右键位置 | 菜单项 |
+| 操作 | 范围 |
 | --- | --- |
-| 侧栏**会话行** | 删除会话（永久删除该会话的本地日志目录） |
-| 对话区右上「更多」 | 删除会话（同一个确认框） |
-| 侧栏**工作区行** | 归档全部会话 / 删除全部会话 |
+| 归档全部空闲会话 | 只归档尚未归档且没有活动的会话，保留日志。 |
+| 仅删除已归档会话 | 只清理这个项目中已归档的会话，保留未归档会话。 |
+| 删除全部会话 | 包含这个项目中已归档和未归档的会话，跳过仍有活动的会话。 |
+
+右键侧栏中的会话，或打开对话区右上角的「更多」，可选「删除会话」单独删除。如果能确定会话唯一所属的项目，菜单还会显示带「本项目 · 」前缀的三项批量操作。
+
+**删除会永久移除本地会话日志，无法恢复。** 请先核对确认框内的项目名称、路径和范围。插件不会删除项目源码或项目目录。
 
 > 本项目授权 [DSH Plugin](https://dsh-plugin.org/) 收录本仓库，并在该站展示插件信息。
 
-仓库地址：<https://github.com/jayceng168/dsh-session-delete>
+[GitHub 仓库](https://github.com/jayceng168/dsh-session-delete)
 
-## 0.2.0 重写说明（适配 DSH 0.3.x）
+## 0.3.0 的处理规则
 
-0.1.0 是按 DSH 0.1.0-rc.6 写的，在 0.3.x 上**静默失效**，原因有三处：
+- **有活动，已跳过**　DSH 报告对话轮次、后台任务、子代理或定时任务仍有活动时，插件会保留会话。单条删除会显示活动类别。批量操作会继续处理其他会话。
+- **待删除**　DSH 有时仍持有空闲会话的写入句柄。插件会先归档，并列出待删除的会话 ID。释放句柄或下次加载插件时，插件会再次核对项目归属、归档状态、活动和日志版本。若仍无法取得独占写锁，保留待办供下次加载时重试。
+- **撤销待删除**　在实际删除前，到归档列表对相应会话执行「取消归档」。已经删除的会话无法撤销。
+- **已更改，已保留**　确认时记录的项目归属或归档状态与执行时不符，或排队后日志版本发生变化时，插件会跳过该会话。旧版日志自动迁移也可能改变版本，请核对记录后重新操作。
+- **失败**　归档可能已经完成。若提示会话仍在归档列表中，请查看该列表。若请求超时，请先刷新核对结果，避免重复操作。
 
-| 位置 | 0.1.0 的做法 | 0.3.x 的现实 |
-| --- | --- | --- |
-| 菜单注入 | `MutationObserver` 克隆菜单 DOM：`div[role="menu"]` → `div[role="presentation"]` → `div > button` | 菜单改由 `ctx.contextMenus` 数据注册渲染，DOM 里**已无** `role="presentation"`，观察器永远匹配不到 |
-| 会话定位 | `ctx.sessionPersistence.locate(header)` 取路径 | 服务已**没有** `locate()`，只有 `create/open/stat/list/flush`；路径要从 `list()` 快照的 `location.path` 取 |
-| 删除文件 | `ctx.shell.run('Remove-Item'/'rm')` | 可用，但多一层版本耦合；本版直接用 `node:fs` 的 `rm(dir, {recursive:true})` |
+## 实现与限制
 
-本版改为：
+客户端通过 `contextMenus` 注册 `workspace`、`session`、`sessionHeader` 三种菜单，在 `shell.overlay` 显示确认框。批量范围取自确认框打开时的项目成员列表，之后新建的会话不会加入本次操作。服务端逐条检查项目归属和活动，不会强制停止工作。
 
-- **Client 半**用官方菜单服务 `ctx.contextMenus.register({ id, target, order, resolve })`。
-  `target` 是**目标族名**，`MenuRegistry.resolve()` 按 `p.kind === target.kind` 精确过滤，
-  族名写错不会报错，只是菜单项永远不出现。三个族名的真实来源：
+仅支持 DSH JSONL 持久化后端。路径来自 `sessionPersistence.stat()`，会话 ID 必须与日志头和父目录名一致。会话目录只能包含符合格式的 JSONL 日志（可使用 Zstandard 压缩）和可选的 `session.lock`。遇到其他文件、子目录或符号链接会拒绝删除。实际删除前会通过 `sessionPersistence.open()` 取得独占写入权并再次核对版本。
 
-  | target | 位置 | `resolve` 收到的 `value` |
-  | --- | --- | --- |
-  | `'session'` | 侧栏会话行（`dsh-client-ui-workspace`） | `{ sessionId, displayTitle }` |
-  | `'sessionHeader'` | 对话区右上「更多」（`dsh-client-ui-conversation`） | `{ sessionId }`（无标题） |
-  | `'workspace'` | 侧栏工作区行 | `{ workspaceId, path, displayTitle }` |
+四个接口都在 `/dsh-session-delete/` 下，仅接受经过认证的 DSH 所有者提交的 JSON POST 请求。
 
-  `resolve(value)` 返回动作数组（`{ id, label, danger, separatorBefore, icon, run }`），
-  随插件卸载自动撤销。
-- **Host 半**用 `sessionPersistence.list()` 的 `location.path` 定位会话目录，
-  校验通过后 `rm` 整目录，再做 `archiveSession` + `detachSession` 簿记。
+| 接口 | 客户端提交的字段 |
+| --- | --- |
+| `delete` | `sessionId`、`workspaceId`（无归属时为 `null`）、`wasArchived` |
+| `archive-all` | `workspaceId`、`sessionIds` |
+| `delete-archived` | `workspaceId`、`sessionIds` |
+| `delete-all` | `workspaceId`、`sessionIds`、`archivedSessionIds` |
 
-## 安全规则（宁可不删，也不猜路径）
+单条删除返回 202 表示已排队。批量响应分别给出 `archived`、`deleted`、`pending`、`active`、`changed`、`missing` 的数量，以及 `pendingIds`、`failed` 和 `warnings` 明细。
 
-删除前逐条校验，任何一条不满足都返回 `unsafe-path` 并**什么都不做**：
+## 安装与测试
 
-1. 该会话在 `sessionPersistence.list()` 快照中存在；
-2. 快照带 `location.kind === 'jsonl'` 且 `location.path` 非空；
-3. `dirname(location.path)` 的目录名**必须等于**会话 id；
-4. 该目录内**至少有一个** `session.*.jsonl`（或 `.jsonl.zstd`）日志文件；
-5. 该目录内**不含子目录**（防止误删上层目录或数据库目录）。
+在 DSH 的「插件」中选择「添加插件」，选择本仓库所在的本地目录并启用插件。
 
-另外，会话若在当前进程内 live（`ctx.sessions.get(id) !== undefined`），一律拒绝（HTTP 409 `live`）。
+在仓库根目录使用 Node.js 22 或更新版本运行离线测试。
 
-## 路由（Host 半，同源 fetch）
-
-| 方法 | 路径 | 请求体 | 成功响应 |
-| --- | --- | --- | --- |
-| POST | `/dsh-session-delete/delete` | `{ sessionId }` | `{ ok: true }` |
-| POST | `/dsh-session-delete/delete-all` | `{ workspaceId }` | `{ ok: true, deleted, live, missing, failed }` |
-| POST | `/dsh-session-delete/archive-all` | `{ workspaceId }` | `{ ok: true, archived, failed }` |
-
-失败码：`bad-args`(400) / `missing`(404) / `unknown-workspace`(404) / `live`(409) /
-`no-location` / `no-dir` / `unsafe-path` / `rm-failed` / `list-failed`(500)。
-
-## 安装
-
-随包带 `cordis.patch.yml`（`dsh.bundle.patch`），用 `dsh plugin --profile <profile> add <本包>` 安装后重启 DSH 即可。
-也可以手动把 `- insert: [{ id: dsh-session-delete, name: dsh-session-delete }]` 加进 profile 的 `cordis.patch.yml`。
-
-## 离线自测
-
-```bash
-node test/run.mjs
+```sh
+node --test test/run.mjs
 ```
 
-桩掉 `webServer` / `sessionPersistence` / `workspaceRegistry` / `sessions` 与浏览器 `window`、`document`，
-真实跑一遍：路由注册、正常删除、live 拒绝、缺失、布局不符、目录名不符、批量归档、批量删除，
-以及 client 半的菜单贡献与 `resolve` 返回值。
+测试使用独立临时目录和模拟的宿主服务，覆盖单条与批量操作、待删除恢复与撤销、写锁争用、权限和菜单注册。测试不会读取或删除真实会话，也不渲染浏览器界面。
