@@ -46,7 +46,13 @@ DSH 0.3.x 会话管理插件。右键侧栏中的项目名，或打开项目的�
 
 ## 安装与测试
 
-在 DSH 的「插件」中选择「添加插件」，选择本仓库所在的本地目录并启用插件。
+从 [GitHub Releases](https://github.com/jayceng168/dsh-session-delete/releases/latest) 下载 `dsh-session-delete-0.3.2.tgz` 安装包后，可执行：
+
+```sh
+dsh plugin --profile desktop add ./dsh-session-delete-0.3.2.tgz
+```
+
+也可以在 DSH 的「插件」中选择「添加插件」，选择本仓库所在的本地目录，或解压安装包得到的 `package` 目录，并启用插件。
 
 在仓库根目录使用 Node.js 22 或更新版本运行离线测试。
 
